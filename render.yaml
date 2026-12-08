@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: worth-justinboltz
+    runtime: rust
+    plan: free
+    region: ohio
+    repo: https://github.com/justinboltz/worth-rust
+    branch: codex/hosted-rust-cutover
+    autoDeployTrigger: "off"
+    buildCommand: cargo build --locked --release --bins
+    startCommand: ./target/release/worth
+    healthCheckPath: /up
+    envVars:
+      - key: RUSTUP_TOOLCHAIN
+        value: 1.88.0
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: RUST_LOG
+        value: worth=info,tower_http=info
+      - key: DATABASE_URL
+        sync: false
+      - key: WORTH_ENCRYPTION_KEY
+        sync: false

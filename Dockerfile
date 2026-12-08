@@ -15,6 +15,6 @@ COPY --from=build /app/target/release/worth /usr/local/bin/worth
 COPY static static
 COPY templates templates
 USER worth
-ENV BIND_ADDRESS=0.0.0.0:3001 COOKIE_SECURE=true
+ENV PORT=3001 COOKIE_SECURE=true
 EXPOSE 3001
 CMD ["worth"]
