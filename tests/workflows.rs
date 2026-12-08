@@ -125,6 +125,12 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     db::initialize(&pool).await?;
     let state = AppState::new(pool.clone(), [42; 32], false)?;
     let app = web::router(state.clone());
+    let health = app
+        .clone()
+        .oneshot(Request::builder().uri("/up").body(Body::empty())?)
+        .await?;
+    assert_eq!(health.status(), StatusCode::OK);
+    assert_eq!(health.headers()["x-worth-runtime"], "rust");
     let mut a = Browser {
         app: app.clone(),
         cookie: String::new(),
@@ -550,9 +556,14 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     drop(a);
     drop(b);
     drop(stale);
+    pool.close().await;
+    let unavailable = app
+        .clone()
+        .oneshot(Request::builder().uri("/up").body(Body::empty())?)
+        .await?;
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
     drop(app);
     drop(state);
-    pool.close().await;
     sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .execute(&admin)
         .await?;
