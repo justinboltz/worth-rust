@@ -1,4 +1,4 @@
-use crate::db;
+use crate::{db, ledger_math};
 use anyhow::{Result, bail};
 use chrono::{Datelike, Duration, Months, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -60,6 +60,20 @@ pub fn amount(s: &str) -> Result<Decimal> {
     }
     Ok(n)
 }
+// Only use for validated amounts and NUMERIC(...,2/4) ledger columns. Scale
+// the signed mantissa directly so no floating-point or rounding step intervenes.
+pub(crate) fn ledger_units(value: Decimal) -> i128 {
+    value.mantissa() * 10_i128.pow(4 - value.scale())
+}
+
+// Preserve every digit for storage and reporting, even for aggregate totals
+// wider than Decimal's 96-bit mantissa. Only the money display filter rounds.
+pub(crate) fn units_text(units: i128) -> String {
+    let sign = if units < 0 { "-" } else { "" };
+    let magnitude = units.unsigned_abs();
+    format!("{sign}{}.{:04}", magnitude / 10_000, magnitude % 10_000)
+}
+
 pub fn date(s: &str) -> Result<NaiveDate> {
     Ok(NaiveDate::parse_from_str(s, "%Y-%m-%d")?)
 }
@@ -498,8 +512,8 @@ impl Ledger {
     }
     pub fn budget_summary(&self, b: &Value, month: NaiveDate) -> Value {
         let ids = self.subtree(b.id("category_id"));
-        let mut prior = Decimal::ZERO;
-        let mut spent = Decimal::ZERO;
+        let mut prior = 0;
+        let mut spent = 0;
         for t in &self.transactions {
             if self.reportable(t)
                 && ids.contains(&t.id("category_id"))
@@ -507,26 +521,26 @@ impl Ledger {
                 && t.dec("amount") > Decimal::ZERO
             {
                 if t.day("date") >= month && t.day("date") <= month_end(month) {
-                    spent += t.dec("amount")
+                    spent += ledger_units(t.dec("amount"))
                 } else if t.day("date") >= b.day("starts_on") && t.day("date") < month {
-                    prior += t.dec("amount")
+                    prior += ledger_units(t.dec("amount"))
                 }
             }
         }
         let months = (month.year() - b.day("starts_on").year()) * 12 + month.month() as i32
             - b.day("starts_on").month() as i32;
-        let available = if months < 0 {
-            Decimal::ZERO
-        } else if b.flag("rollover") {
-            b.dec("amount") * Decimal::from(months + 1) - prior
-        } else {
-            b.dec("amount")
-        };
+        let (available, remaining) = ledger_math::budget(
+            ledger_units(b.dec("amount")),
+            i128::from(months),
+            b.flag("rollover"),
+            prior,
+            spent,
+        );
         let mut v = b.clone();
         v["category_name"] = json!(self.category_name(b.id("category_id")));
-        v["spent"] = json!(spent.to_string());
-        v["available"] = json!(available.to_string());
-        v["remaining"] = json!((available - spent).to_string());
+        v["spent"] = json!(units_text(spent));
+        v["available"] = json!(units_text(available));
+        v["remaining"] = json!(units_text(remaining));
         v
     }
     pub fn net_worth(&self, currency: &str, from: NaiveDate, to: NaiveDate) -> Vec<Value> {
@@ -663,11 +677,12 @@ impl Ledger {
     }
 }
 pub fn signed_balance(a: &Value, value: Decimal) -> Decimal {
-    if ["credit", "loan"].contains(&a.s("account_type")) {
-        -value
-    } else {
-        value
-    }
+    let liability = ["credit", "loan"].contains(&a.s("account_type"));
+    // Sign is independent of the scale. Retain the exact input precision.
+    Decimal::from_i128_with_scale(
+        ledger_math::signed_balance(value.mantissa(), liability),
+        value.scale(),
+    )
 }
 pub fn detection_key(t: &Value) -> Option<String> {
     Some(hash(&crate::imports::rails_json(&json!([

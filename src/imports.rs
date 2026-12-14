@@ -1,6 +1,7 @@
 use crate::{
     db,
     domain::{self, Ledger, Record},
+    ledger_math::should_import,
     web::{self, AppState, Input},
 };
 use anyhow::{Result, bail};
@@ -1007,9 +1008,12 @@ async fn commit_csv(
     let mut count = 0;
     let mut duplicate_count = 0;
     for row in array(&preview["rows"]) {
-        if row.flag("existing")
-            || row.flag("duplicate") && !selected.contains(&row.id("number").to_string())
-        {
+        if !should_import(
+            row.flag("existing"),
+            false, // CSV identities are derived from the row, not a provider ID.
+            row.flag("duplicate"),
+            selected.contains(&row.id("number").to_string()),
+        ) {
             continue;
         }
         let category = batch["settings"]["categories"][row.s("source_category")]
@@ -1125,9 +1129,12 @@ async fn commit_tiller(conn: &mut PgConnection, batch: &Value, l: &Ledger) -> Re
         account_map.insert(source.s("key").to_string(), id);
     }
     let importable = |r: &Value| {
-        !r.flag("existing")
-            && !r.flag("conflict")
-            && (!r.flag("duplicate") || settings.s("include_duplicates") == "1")
+        should_import(
+            r.flag("existing"),
+            r.flag("conflict"),
+            r.flag("duplicate"),
+            settings.s("include_duplicates") == "1",
+        )
     };
     let needed = rows
         .iter()

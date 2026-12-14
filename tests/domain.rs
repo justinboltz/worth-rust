@@ -26,6 +26,28 @@ fn precise_money_and_import_signs() {
     assert_eq!(p["rows"][1].dec("amount"), Decimal::from(-2500));
 }
 #[test]
+fn csv_replay_recognizes_distinct_occurrences_of_identical_rows() {
+    let batch = json!({"csv_text":"date,description,amount\n2026-01-02,Fare,2.30\n2026-01-02,Fare,2.30\n","settings":{}});
+    let mut ledger = Ledger::default();
+    let preview = imports::csv_preview(&batch, &ledger).unwrap();
+    let rows = preview["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(
+        rows[0].s("source_transaction_id"),
+        rows[1].s("source_transaction_id")
+    );
+    assert!(rows[1].flag("duplicate"));
+    ledger.transactions = rows.clone();
+    for row in &mut ledger.transactions {
+        row["source"] = json!("import");
+    }
+    let replay = imports::csv_preview(&batch, &ledger).unwrap();
+    let repeated = replay["rows"].as_array().unwrap();
+    assert_eq!(repeated.len(), 2);
+    assert!(repeated.iter().all(|row| row.flag("existing")));
+}
+
+#[test]
 fn splits_inherit_parent_exclusions() {
     let mut parent = t(1, "Purchase", "100", "2026-11-01");
     parent["is_split"] = json!(true);
@@ -194,6 +216,63 @@ fn rollover_carries_overspending_and_includes_children() {
     let summary = l.budget_summary(&budget, domain::date("2026-11-01").unwrap());
     assert_eq!(summary.dec("available"), Decimal::from(80));
 }
+#[test]
+fn budget_rollover_preserves_fractional_cents_and_overspending() {
+    let mut prior = t(1, "Prior", "10.0001", "2026-10-31");
+    let mut current = t(2, "Current", "10", "2026-11-01");
+    let mut excluded = t(3, "Transfer", "300", "2026-11-02");
+    excluded["transfer"] = json!(true);
+    for row in [&mut prior, &mut current, &mut excluded] {
+        row["category_id"] = json!(1);
+    }
+    let ledger = Ledger {
+        transactions: vec![prior, current, excluded],
+        categories: vec![json!({"id":1,"name":"Food"})],
+        ..Default::default()
+    };
+    let mut budget = json!({"category_id":1,"amount":"10.00","currency":"USD","starts_on":"2026-10-01","rollover":true});
+    let month = domain::date("2026-11-01").unwrap();
+    let summary = ledger.budget_summary(&budget, month);
+    assert_eq!(summary.s("available"), "9.9999");
+    assert_eq!(summary.s("remaining"), "-0.0001");
+    budget["rollover"] = json!(false);
+    assert_eq!(
+        ledger.budget_summary(&budget, month).dec("remaining"),
+        Decimal::ZERO
+    );
+    let before = domain::date("2026-09-01").unwrap();
+    assert_eq!(
+        ledger.budget_summary(&budget, before).dec("available"),
+        Decimal::ZERO
+    );
+}
+
+#[test]
+fn transfer_and_card_payment_preserve_snapshot_totals() {
+    let mut ledger = Ledger::default();
+    for (id, kind, before, after) in [
+        (1, "depository", "250.00", "149.9999"),
+        (2, "depository", "10", "110"),
+        (3, "credit", "12.0001", "12"),
+    ] {
+        ledger
+            .accounts
+            .push(json!({"id":id,"account_type":kind,"tracked":true,"iso_currency_code":"USD"}));
+        for (date, amount) in [("2026-01-01", before), ("2026-01-02", after)] {
+            ledger.snapshots.push(json!({"account_id":id,"as_of_date":date,"current_balance":amount,"iso_currency_code":"USD"}));
+        }
+    }
+    let points = ledger.net_worth(
+        "USD",
+        domain::date("2026-01-01").unwrap(),
+        domain::date("2026-01-02").unwrap(),
+    );
+    assert_eq!(points.len(), 2);
+    for point in points {
+        assert_eq!(point.dec("value"), Decimal::new(2_479_999, 4));
+    }
+}
+
 #[test]
 fn net_worth_uses_latest_observations_and_separates_currencies() {
     let l = Ledger {

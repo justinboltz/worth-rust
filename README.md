@@ -6,8 +6,8 @@ wordmark, page titles, and bank-link client name remain **Worth**.
 
 The backend runs on Axum, SQLx/PostgreSQL, and Tokio. MiniJinja renders the HTML;
 Turbo and the existing Worth CSS keep the web and Hotwire Native navigation model.
-Amounts use decimal arithmetic throughout the ledger. There is no Ruby dependency
-at runtime; Ruby is used only by the optional one-time Rails comparison/import tools.
+Worth represents money with decimals and exact integer units. Ruby is only needed
+for the optional Rails comparison/import tools and the proof checker.
 
 ## Run beside Rails
 
@@ -125,6 +125,11 @@ diagnosis. Unit tests can run without PostgreSQL using `cargo test --test domain
 
 GitHub Actions runs formatting, Clippy with warnings denied, unit/HTTP/database tests,
 and a release build. Tests use synthetic fixtures and never contact real banks.
+
+Run `bin/verify` to check the [Lean proofs](verification/README.md) for splits,
+net-worth transfers, budgets, and import replay. CI runs this as a separate job.
+The checker translates the Rust used by Worth on every run. It requires no
+database, application secrets, or bank connection.
 
 Run the server from the repository root, or set `WORTH_ASSET_ROOT` to the directory
 containing `templates/` and `static/`. For production, use TLS, `COOKIE_SECURE=true`,

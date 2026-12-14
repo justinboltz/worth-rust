@@ -1,0 +1,95 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "digest"
+require "fileutils"
+require "tmpdir"
+
+ROOT = File.expand_path("..", __dir__)
+LEAN = "4.36.0"
+AENEAS = "nightly-2026.12.14-b89ab1e"
+RUST = "nightly-2026-11-25" # Charon's compiler, independent of Cargo's rust-toolchain.toml.
+PLATFORMS = {
+  "arm64-darwin" => %w[
+    darwin_aarch64 49acada8749ad1343eff1224a3d2510ac61ed53363d37b5e738e8c587e7deabd
+    macos-aarch64 4010869075a5644a9ef77c7d7833d8f9bf2e06b79eca74fd56bd24731d98dc85
+  ],
+  "x86_64-linux" => %w[
+    linux 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+    linux-x86_64 c7f37e5b603cc3c8051f91eb0f2a2a52fc3980d58c838622ea7bc2ef25108061
+  ],
+  "aarch64-linux" => %w[
+    linux_aarch64 35471998152191ef809418ce5bf61f8fc5f209e5e3be05b48bdc4949fdb3e726
+    linux-aarch64 a5b7562a9ad7f7fe2c23d789235bb1f2897881de74bf366f5f56f5bea1fb92a6
+  ]
+}.freeze
+platform = PLATFORMS.keys.find { |prefix| RUBY_PLATFORM.start_with?(prefix) }
+abort "No pinned verification tools for #{RUBY_PLATFORM}" unless platform
+lean_os, lean_hash, aeneas_os, aeneas_hash = PLATFORMS.fetch(platform)
+CACHE = File.join(ROOT, "tmp", "verification", platform)
+
+def run(*args)
+  system(*args) || abort("Failed: #{args.join(' ')}")
+end
+
+def install(url, sha, dir, *flags)
+  return if File.directory?(dir)
+
+  Dir.mktmpdir("install-", CACHE) do |tmp|
+    archive = File.join(tmp, File.basename(url))
+    run "curl", "-fsSL", "--retry", "3", "-o", archive, url
+    abort "Checksum mismatch for #{url}" unless Digest::SHA256.file(archive).hexdigest == sha
+
+    FileUtils.mkdir(File.join(tmp, "tools"))
+    run "tar", "-xf", archive, "-C", File.join(tmp, "tools"), *flags
+    File.rename(File.join(tmp, "tools"), dir)
+  end
+end
+
+FileUtils.mkdir_p(CACHE)
+lean = File.join(CACHE, "lean-#{LEAN}")
+tools = File.join(CACHE, AENEAS)
+install "https://github.com/leanprover/lean4/releases/download/v#{LEAN}/lean-#{LEAN}-#{lean_os}.tar.zst",
+        lean_hash, lean, "--strip-components=1"
+install "https://github.com/AeneasVerif/aeneas/releases/download/#{AENEAS}/aeneas-#{aeneas_os}.tar.gz",
+        aeneas_hash, tools
+
+ENV["PATH"] = "#{lean}/bin:#{ENV.fetch('PATH')}"
+ENV["RUSTUP_HOME"] = File.join(CACHE, "rustup")
+ENV["RUSTUP_TOOLCHAIN"] = RUST
+ENV["MATHLIB_CACHE_DIR"] = File.join(CACHE, "mathlib")
+ENV["MATHLIB_NO_CACHE_ON_UPDATE"] = "1"
+backend = File.join(tools, "backends", "lean")
+Dir.chdir(backend) do
+  unless File.exist?(".ready")
+    run "rustup", "toolchain", "install", RUST, "--profile", "minimal",
+        "--component", "rustc-dev,rust-src", "--no-self-update"
+    # Fetch only the transitive Mathlib dependencies of the pinned backend.
+    imports = Dir["Aeneas{,Meta}{.lean,/**/*.lean}"].flat_map do |file|
+      File.read(file).scan(/^(?:public |meta )*import (Mathlib\.[\w.]+)/).flatten
+    end
+    abort "No Mathlib imports found" if imports.empty?
+    run "lake", "exe", "cache", "get", *imports.uniq.sort
+    run "lake", "build", "Batteries.Data.BitVec.Lemmas"
+    FileUtils.touch(".ready")
+  end
+  paths = IO.popen(%w[lake env printenv LEAN_PATH], &:read).strip
+  abort "Could not locate Lean libraries" unless $?.success? && !paths.empty?
+  ENV["LEAN_PATH"] = paths
+end
+
+# A fresh output directory prevents stale generated definitions from passing.
+Dir.mktmpdir("proofs-", CACHE) do |out|
+  Dir.chdir(ROOT) do
+    run "#{tools}/charon", "rustc", "--preset=aeneas", "--sysroot", "default",
+        "--dest-file", "#{out}/ledger_math.llbc", "--", "--edition=2024", "--crate-type=lib", "src/ledger_math.rs"
+    run "#{tools}/aeneas", "-backend", "lean", "-no-progress-bar", "-dest", out,
+        "#{out}/ledger_math.llbc"
+  end
+  Dir.chdir(out) do
+    ENV["LEAN_PATH"] = "#{out}:#{ENV.fetch('LEAN_PATH')}"
+    run "lean", "-o", "LedgerMath.olean", "LedgerMath.lean"
+    run "lean", "-DwarningAsError=true", "#{ROOT}/verification/Proofs.lean"
+  end
+end
+puts "Verified split totals, net-worth transfers, budget arithmetic and import replay."

@@ -5,6 +5,14 @@ on:
 permissions:
   contents: read
 jobs:
+  verify:
+    name: Lean ledger proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Translate Rust with Aeneas and check the proofs
+        run: bin/verify
   test:
     runs-on: ubuntu-latest
     services:

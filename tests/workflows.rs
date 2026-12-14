@@ -213,7 +213,7 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
                 ("splits[0][name]", "Food"),
                 ("splits[0][amount]", "50"),
                 ("splits[1][name]", "Household"),
-                ("splits[1][amount]", "50"),
+                ("splits[1][amount]", "50.2499"),
             ],
         )
         .await;
@@ -226,15 +226,25 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
         &format!("/transactions/{transaction}/split"),
         &[
             ("splits[0][name]", "Food"),
-            ("splits[0][amount]", "60.25"),
+            ("splits[0][amount]", "60.2501"),
             ("splits[0][category_id]", &category.to_string()),
             ("splits[1][name]", "Household"),
-            ("splits[1][amount]", "40"),
+            ("splits[1][amount]", "39.9999"),
         ],
     )
     .await;
     let mut conn = pool.acquire().await?;
     let l = Ledger::load(&mut conn, user).await?;
+    let children = l
+        .transactions
+        .iter()
+        .filter(|row| row.id("parent_id") == transaction)
+        .map(|row| row.dec("amount"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        children,
+        [domain::amount("60.2501")?, domain::amount("39.9999")?]
+    );
     assert_eq!(
         l.report(
             domain::date("2026-11-01")?,
@@ -400,7 +410,32 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
             .iter()
             .all(|r| r.flag("existing"))
     );
+    let replay = db::save(
+        &mut conn,
+        "import_batches",
+        user,
+        None,
+        json!({"csv_text":include_str!("fixtures/mint.csv"),"settings":{"currency":"USD"}}),
+    )
+    .await?;
     drop(conn);
+    a.save(
+        &format!("/imports/{}", replay.id("id")),
+        &[
+            ("commit_import", "1"),
+            ("include_duplicates[]", "2"),
+            ("include_duplicates[]", "3"),
+        ],
+    )
+    .await;
+    let receipt = db::owned(
+        &mut *pool.acquire().await?,
+        "import_batches",
+        user,
+        replay.id("id"),
+    )
+    .await?;
+    assert_eq!(receipt["settings"]["result"]["transactions"], json!(0));
     // Workbook import preserves source categories, latest daily observations and account overrides.
     let workbook = imports::read_tiller(include_bytes!("fixtures/tiller.xlsx").to_vec())?;
     let mut conn = pool.acquire().await?;
@@ -445,9 +480,22 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     drop(conn);
     a.save(
         &format!("/imports/{}", batch.id("id")),
-        &[("currency", "USD"), ("commit_import", "1")],
+        &[
+            ("currency", "USD"),
+            ("commit_import", "1"),
+            ("include_duplicates", "1"),
+        ],
     )
     .await;
+    let receipt = db::owned(
+        &mut *pool.acquire().await?,
+        "import_batches",
+        user,
+        batch.id("id"),
+    )
+    .await?;
+    assert_eq!(receipt["settings"]["result"]["transactions"], json!(0));
+    assert_eq!(receipt["settings"]["result"]["already_imported"], json!(4));
     // Plaid upserts preserve manual choices, tracking and splits when amounts change.
     let mut conn = pool.acquire().await?;
     let institution:i64=sqlx::query_scalar("INSERT INTO institutions(name,plaid_institution_id) VALUES('Test Bank','test') RETURNING id").fetch_one(&mut *conn).await?;

@@ -291,12 +291,12 @@ async fn transactions(
         if rows.len() < 2 {
             bail!("Enter at least two split rows")
         }
-        let mut total = rust_decimal::Decimal::ZERO;
+        let mut parts = Vec::with_capacity(rows.len());
         for r in &rows {
-            total += domain::amount(r.s("amount"))?;
+            parts.push(domain::ledger_units(domain::amount(r.s("amount"))?));
             owned_category(l, r.id("category_id"))?
         }
-        if total != parent.dec("amount") {
+        if !crate::ledger_math::valid_split(domain::ledger_units(parent.dec("amount")), &parts) {
             bail!("Splits must add up to the original amount")
         }
         sqlx::query("DELETE FROM transactions WHERE user_id=$1 AND parent_id=$2")
@@ -304,7 +304,7 @@ async fn transactions(
             .bind(id)
             .execute(&mut *conn)
             .await?;
-        for r in rows {
+        for (r, units) in rows.into_iter().zip(parts) {
             let mut child = select(
                 &parent,
                 &[
@@ -319,7 +319,7 @@ async fn transactions(
             );
             merge(
                 &mut child,
-                json!({"parent_id":id,"amount":r.s("amount"),"name":if r.s("name").is_empty(){parent.s("name")}else{r.s("name")},"category_id":if r.id("category_id")==0{Value::Null}else{json!(r.id("category_id"))},"category_locked":true,"category_origin":"split","category_reason":"Your split category"}),
+                json!({"parent_id":id,"amount":domain::units_text(units),"name":if r.s("name").is_empty(){parent.s("name")}else{r.s("name")},"category_id":if r.id("category_id")==0{Value::Null}else{json!(r.id("category_id"))},"category_locked":true,"category_origin":"split","category_reason":"Your split category"}),
             );
             db::save(conn, "transactions", user, None, child).await?;
         }
