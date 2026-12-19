@@ -13,6 +13,35 @@ use chrono::{Duration, Months};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
+fn paginate_preview(preview: &mut Value, context: &mut Value, params: &Value, tiller: bool) {
+    // CSV duplicate choices are submitted together, so keep those rows on one page.
+    if let Some(rows) = preview["rows"].as_array_mut() {
+        rows.retain(|r| match params.s("review") {
+            "duplicates" => r.flag("duplicate") && !r.flag("existing") && !r.flag("conflict"),
+            "changes" => r.flag("conflict"),
+            _ => true,
+        });
+        let per_page = if tiller { 50 } else { rows.len().max(1) };
+        let (page, pages) = retain_page(rows, params.id("page"), per_page);
+        context["preview_pages"] = json!(pages);
+        context["preview_page"] = json!(page);
+    }
+    if let Some(rows) = preview["balances"].as_array_mut() {
+        context["balance_count"] = json!(rows.len());
+        let (page, pages) = retain_page(rows, params.id("balance_page"), 100);
+        context["balance_pages"] = json!(pages);
+        context["balance_page"] = json!(page);
+    }
+}
+
+fn retain_page(rows: &mut Vec<Value>, requested: i64, per_page: usize) -> (usize, usize) {
+    let pages = rows.len().div_ceil(per_page).max(1);
+    let page = requested.clamp(1, pages as i64) as usize;
+    rows.truncate(page * per_page);
+    rows.drain(..(page - 1) * per_page);
+    (page, pages)
+}
+
 pub async fn page(
     state: &AppState,
     session: &Session,
@@ -429,17 +458,6 @@ pub async fn page(
         "imports" => {
             context["screen"] = json!("imports");
             context["title"] = json!("Import data");
-            context["profiles"] = json!(db::rows(&mut conn, "import_profiles", user).await?);
-            let batches = db::rows(&mut conn, "import_batches", user).await?;
-            context["recent_imports"] = json!(
-                batches
-                    .iter()
-                    .rev()
-                    .filter(|b| !b["imported_at"].is_null())
-                    .take(10)
-                    .map(|b| actions::select(b, &["id", "imported_at", "settings"]))
-                    .collect::<Vec<_>>()
-            );
             if let Some(id) = id {
                 let batch = db::owned(&mut conn, "import_batches", user, id).await?;
                 if batch["imported_at"].is_null() {
@@ -448,38 +466,24 @@ pub async fn page(
                     } else {
                         imports::csv_preview(&batch, &l)?
                     };
-                    let rows = preview["rows"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|r| match p.s("review") {
-                            "duplicates" => {
-                                r.flag("duplicate") && !r.flag("existing") && !r.flag("conflict")
-                            }
-                            "changes" => r.flag("conflict"),
-                            _ => true,
-                        })
-                        .collect::<Vec<_>>();
-                    let per_page = if batch["settings"].s("format") == "tiller" {
-                        50
-                    } else {
-                        rows.len().max(1)
-                    };
-                    let pages = rows.len().div_ceil(per_page).max(1);
-                    let page = p.id("page").max(1).min(pages as i64) as usize;
-                    preview["rows"] = json!(
-                        rows.into_iter()
-                            .skip((page - 1) * per_page)
-                            .take(per_page)
-                            .collect::<Vec<_>>()
+                    paginate_preview(
+                        &mut preview,
+                        &mut context,
+                        p,
+                        batch["settings"].s("format") == "tiller",
                     );
-                    context["preview_pages"] = json!(pages);
-                    context["preview_page"] = json!(page);
                     context["preview"] = preview;
                 }
-                context["batch"] = batch;
+                context["batch"] = actions::select(&batch, &["id", "imported_at", "settings"]);
                 context["title"] = json!("Review import");
+            } else {
+                context["profiles"] = json!(db::rows(&mut conn, "import_profiles", user).await?);
+                let recent: Vec<Value> = sqlx::query_scalar(
+                    "SELECT jsonb_build_object('id', id, 'imported_at', imported_at, 'settings', settings)
+                     FROM import_batches WHERE user_id = $1 AND imported_at IS NOT NULL
+                     ORDER BY imported_at DESC, id DESC LIMIT 10"
+                ).bind(user).fetch_all(&mut *conn).await?;
+                context["recent_imports"] = Value::Array(recent);
             }
         }
         "bank_connections" => {
@@ -662,5 +666,92 @@ fn template_value(value: &Value) -> minijinja::Value {
             .iter()
             .map(|(k, v)| (k.clone(), template_value(v)))
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn new_csv_previews_category_choices_before_any_mapping_is_saved() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let state = AppState::new(pool, [0; 32], false).unwrap();
+        let batch = json!({"id":1,"settings":{"currency":"USD"},
+            "csv_text":include_str!("../tests/fixtures/mint.csv")});
+        let preview = imports::csv_preview(&batch, &Ledger::default()).unwrap();
+        let mut context = json!({"screen":"imports","params":{},"batch":batch,
+            "categories":[{"id":7,"display_name":"Food"}],
+            "currencies":["USD"],"preview":preview,"preview_page":1,"preview_pages":1});
+        let template = state.templates.get_template("app.html").unwrap();
+        let html = template.render(template_value(&context)).unwrap();
+        assert!(html.contains(r#"name="categories[Groceries]""#));
+        assert!(html.contains("Leave uncategorized"));
+        context["batch"]["settings"]["categories"] = json!({"Groceries":"7"});
+        let mapped = template.render(template_value(&context)).unwrap();
+        assert!(mapped.contains(r#"<option value="7" selected>Food</option>"#));
+    }
+
+    #[tokio::test]
+    async fn csv_export_includes_all_matching_rows_and_keeps_signed_amounts() {
+        let rows = (0..115)
+            .map(|i| {
+                json!({
+                    "name":format!("=Test, {i}"), "amount":"-2.1234", "notes":"line one\nline two"
+                })
+            })
+            .collect::<Vec<_>>();
+        for n in [0, rows.len()] {
+            let response = export(&rows[..n]).unwrap();
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/csv; charset=utf-8"
+            );
+            assert!(
+                response.headers()[header::CONTENT_DISPOSITION]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("attachment;")
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 100_000)
+                .await
+                .unwrap();
+            let mut csv = csv::Reader::from_reader(bytes.as_ref());
+            assert_eq!(&csv.headers().unwrap()[1], "Description");
+            let records = csv.records().collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(records.len(), n);
+            for (i, record) in records.iter().enumerate() {
+                assert_eq!(&record[1], format!("'=Test, {i}"));
+                assert_eq!(&record[2], "-2.1234");
+                assert_eq!(&record[6], "line one\nline two");
+            }
+        }
+    }
+
+    #[test]
+    fn preview_pages_keep_counts_filters_and_end_rows() {
+        let rows = (1..=103)
+            .map(|i| json!({"row":i, "duplicate":i%2==1}))
+            .collect::<Vec<_>>();
+        let mut preview = json!({"rows":rows, "balances":rows,"summary":{"daily_balances":103}});
+        let mut context = json!({});
+        paginate_preview(
+            &mut preview,
+            &mut context,
+            &json!({"review":"duplicates","page":"2","balance_page":"999"}),
+            true,
+        );
+        assert_eq!(preview["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(preview["rows"][0]["row"], 101);
+        assert_eq!(preview["balances"].as_array().unwrap().len(), 3);
+        assert_eq!(preview["balances"][2]["row"], 103);
+        assert_eq!(preview["summary"]["daily_balances"], 103);
+        assert_eq!(context["balance_count"], 103);
+        assert_eq!(context["balance_page"], 2);
+
+        let mut csv = json!({"rows":rows});
+        paginate_preview(&mut csv, &mut context, &json!({"page":"-1"}), false);
+        assert_eq!(csv["rows"].as_array().unwrap().len(), 103);
+        assert_eq!(context["preview_pages"], 1);
     }
 }

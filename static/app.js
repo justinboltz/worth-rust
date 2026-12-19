@@ -13,12 +13,13 @@ document.addEventListener('click', async (event) => {
   if (remove) { remove.closest('.split-row').remove(); return; }
   if (event.target.closest('[data-add-split]')) {
     const container = document.querySelector('#split-rows');
-    const last = container?.querySelector('.split-row:last-child');
-    if (!last) return;
-    const clone = last.cloneNode(true);
-    const index = Date.now();
-    clone.querySelectorAll('[name]').forEach(input => { input.name = input.name.replace(/splits\[[^\]]+\]/, `splits[${index}]`); input.value = ''; });
-    container.appendChild(clone); return;
+    const line = document.querySelector('#split-line').content.cloneNode(true);
+    const index = Number(container.dataset.nextIndex || 0);
+    container.dataset.nextIndex = String(index + 1);
+    line.querySelectorAll('[name]').forEach(input => {
+      input.name = input.name.replace('splits[new]', `splits[new-${index}]`);
+    });
+    container.appendChild(line); return;
   }
   const preview = event.target.closest('[data-preview-rule]');
   if (preview) {

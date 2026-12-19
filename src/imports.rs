@@ -199,7 +199,12 @@ impl Workbook {
                 let cached = cell
                     .children()
                     .find(|n| n.has_tag_name("v"))
-                    .and_then(|n| n.text());
+                    .and_then(|n| match cell.attribute("t") {
+                        // Excel stores a formula returning "" as a string with
+                        // an empty <v/>. A missing cache is still an error.
+                        Some("str") => Some(n.text().unwrap_or("")),
+                        _ => n.text(),
+                    });
                 if cell.children().any(|n| n.has_tag_name("f")) && cached.is_none() {
                     bail!(
                         "{name}!{address} has no saved formula result. Recalculate and export again."
@@ -541,6 +546,16 @@ pub fn csv_preview(batch: &Value, l: &Ledger) -> Result<Value> {
     let mut rows = vec![];
     let mut occurrences = HashMap::<String, usize>::new();
     let mut source_categories = HashSet::new();
+    let mut imported = HashSet::new();
+    let mut posted = HashSet::new();
+    for t in &l.transactions {
+        if t.s("source") == "import" {
+            imported.insert(t.s("source_transaction_id"));
+        }
+        if t.id("parent_id") == 0 && t.s("iso_currency_code") == currency {
+            posted.insert((t.s("date"), t.dec("amount")));
+        }
+    }
     for (index, r) in reader.records().enumerate() {
         let r = r?;
         if r.iter().all(|s| s.trim().is_empty()) {
@@ -578,17 +593,8 @@ pub fn csv_preview(batch: &Value, l: &Ledger) -> Result<Value> {
             let count = occurrences.entry(identity.clone()).or_default();
             *count += 1;
             let source_id = domain::hash(&format!("{identity}|{count}"));
-            let existing = l
-                .transactions
-                .iter()
-                .any(|t| t.s("source") == "import" && t.s("source_transaction_id") == source_id);
-            let duplicate = *count > 1
-                || l.transactions.iter().any(|t| {
-                    t.id("parent_id") == 0
-                        && t.s("date") == day.to_string()
-                        && t.dec("amount") == amount
-                        && t.s("iso_currency_code") == currency
-                });
+            let existing = imported.contains(source_id.as_str());
+            let duplicate = *count > 1 || posted.contains(&(day.to_string().as_str(), amount));
             source_categories.insert(value("category").to_string());
             Ok(
                 json!({"number":index+2,"date":day,"name":name,"amount":fixed(amount),"source_account_name":if value("account").is_empty(){None}else{Some(value("account"))},"source_category":value("category"),"notes":value("notes"),"iso_currency_code":currency,"source_transaction_id":source_id,"existing":existing,"duplicate":duplicate}),
@@ -625,26 +631,42 @@ pub async fn tiller_preview(conn: &mut PgConnection, batch: &Value, l: &Ledger) 
     if !domain::CURRENCIES.contains(&currency) {
         bail!("Choose a supported currency")
     }
-    let mut previous = db::rows(conn, "import_batches", l.user).await?;
-    previous.retain(|b| !b["imported_at"].is_null() && b["settings"].s("format") == "tiller");
-    previous.sort_by(|a, b| {
-        a.s("imported_at")
-            .cmp(b.s("imported_at"))
-            .then(a.id("id").cmp(&b.id("id")))
-    });
+    let previous: Vec<Value> = sqlx::query_scalar(
+        "SELECT settings FROM import_batches
+         WHERE user_id = $1 AND imported_at IS NOT NULL AND settings->>'format' = 'tiller'
+         ORDER BY imported_at, id",
+    )
+    .bind(l.user)
+    .fetch_all(&mut *conn)
+    .await?;
+    let institutions: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('account_id',a.id,'institution',i.name)
+         FROM accounts a JOIN plaid_items p ON p.id=a.plaid_item_id
+         JOIN institutions i ON i.id=p.institution_id WHERE a.user_id=$1",
+    )
+    .bind(l.user)
+    .fetch_all(&mut *conn)
+    .await?;
+    preview_workbook(&data, settings, currency, l, &previous, &institutions)
+}
+
+fn preview_workbook(
+    data: &Value,
+    settings: &Value,
+    currency: &str,
+    l: &Ledger,
+    previous: &[Value],
+    institutions: &[Value],
+) -> Result<Value> {
     let mut saved = json!({});
     let mut category_mapping = json!({});
-    for b in &previous {
-        for (k, v) in b["settings"]["accounts"].as_object().into_iter().flatten() {
+    for b in previous {
+        for (k, v) in b["accounts"].as_object().into_iter().flatten() {
             if v != "new" {
                 saved[k] = v.clone()
             }
         }
-        for (k, v) in b["settings"]["manual_asset_mapping"]
-            .as_object()
-            .into_iter()
-            .flatten()
-        {
+        for (k, v) in b["manual_asset_mapping"].as_object().into_iter().flatten() {
             saved[k] = json!(format!(
                 "asset:{}",
                 v.as_i64()
@@ -652,41 +674,44 @@ pub async fn tiller_preview(conn: &mut PgConnection, batch: &Value, l: &Ledger) 
                     .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
             ))
         }
-        for (k, v) in b["settings"]["category_mapping"]
-            .as_object()
-            .into_iter()
-            .flatten()
-        {
+        for (k, v) in b["category_mapping"].as_object().into_iter().flatten() {
             category_mapping[k] = v.clone()
         }
     }
+    // Build the lookup tables once per workbook. Keep ledger order for duplicate reasons.
+    let mut by_source = HashMap::new();
+    let mut provider_ids = HashSet::new();
+    let mut by_amount = HashMap::<Decimal, Vec<&Value>>::new();
+    let mut category_ids = HashMap::<&str, HashSet<i64>>::new();
     for t in &l.transactions {
+        if t.id("parent_id") == 0 && t.s("iso_currency_code") == currency {
+            by_amount.entry(t.dec("amount")).or_default().push(t);
+        }
+        if t.s("source") != "import" {
+            continue;
+        }
+        by_source.entry(t.s("source_transaction_id")).or_insert(t);
+        provider_ids.insert(t["raw_payload"]["tiller"].s("Transaction ID"));
         let name = t["raw_payload"].s("import_category");
-        if t.s("source") == "import"
-            && t.s("category_origin") == "import"
+        if t.s("category_origin") == "import"
             && t.id("category_id") != 0
             && !name.is_empty()
             && category_mapping[name].is_null()
         {
-            let ids = l
-                .transactions
-                .iter()
-                .filter(|r| {
-                    r.s("source") == "import"
-                        && r.s("category_origin") == "import"
-                        && r["raw_payload"].s("import_category") == name
-                        && r.id("category_id") != 0
-                })
-                .map(|r| r.id("category_id"))
-                .collect::<HashSet<_>>();
-            if ids.len() == 1 {
-                category_mapping[name] = json!(t.id("category_id").to_string())
-            }
+            category_ids
+                .entry(name)
+                .or_default()
+                .insert(t.id("category_id"));
         }
     }
-    let institutions:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('account_id',a.id,'institution',i.name) FROM accounts a JOIN plaid_items p ON p.id=a.plaid_item_id JOIN institutions i ON i.id=p.institution_id WHERE a.user_id=$1").bind(l.user).fetch_all(&mut *conn).await?;
+    for (name, ids) in category_ids {
+        if ids.len() == 1 {
+            category_mapping[name] = json!(ids.iter().next().unwrap().to_string());
+        }
+    }
     let mut sources = array(&data["accounts"]);
     let mut errors = array(&data["errors"]);
+    let mut previous_currencies = std::collections::BTreeSet::new();
     let mut selections = json!({});
     for source in &mut sources {
         let key = source.s("key").to_string();
@@ -824,7 +849,11 @@ pub async fn tiller_preview(conn: &mut PgConnection, batch: &Value, l: &Ledger) 
                 .iter()
                 .find(|a| a.id("id").to_string() == selection)
             {
-                if account.s("iso_currency_code") != currency
+                let wrong_currency = account.s("iso_currency_code") != currency;
+                if wrong_currency && known.is_some() {
+                    previous_currencies.insert(account.s("iso_currency_code"));
+                }
+                if (wrong_currency && known.is_none())
                     || (!source.s("class").is_empty()
                         && (["credit", "loan"].contains(&account.s("account_type"))
                             != (source.s("class") == "Liability")))
@@ -867,6 +896,16 @@ pub async fn tiller_preview(conn: &mut PgConnection, batch: &Value, l: &Ledger) 
             daily.insert(key, b);
         }
     }
+    let snapshots = l
+        .snapshots
+        .iter()
+        .map(|s| (s.id("account_id"), s.s("as_of_date")))
+        .collect::<HashSet<_>>();
+    let valuations = l
+        .valuations
+        .iter()
+        .map(|v| (v.id("manual_asset_id"), v.s("valued_on")))
+        .collect::<HashSet<_>>();
     let mut targets = HashMap::<String, HashSet<String>>::new();
     let mut balance_rows = vec![];
     for b in daily.values() {
@@ -885,19 +924,17 @@ pub async fn tiller_preview(conn: &mut PgConnection, batch: &Value, l: &Ledger) 
             if amount < Decimal::ZERO || amount.round_dp(2) != amount {
                 errors.push(json!(format!("Asset valuation on {} requires a nonnegative amount with at most two decimal places.",b.s("date"))))
             }
-            if l.valuations
-                .iter()
-                .any(|v| v.id("manual_asset_id") == id && v.s("valued_on") == b.s("date"))
-            {
+            if valuations.contains(&(id, b.s("date"))) {
                 "existing_asset_valuations_preserved"
             } else {
                 "new_asset_valuations"
             }
         } else if selection == "transactions_only" {
             "skipped_balances"
-        } else if l.snapshots.iter().any(|v| {
-            v.id("account_id").to_string() == selection && v.s("as_of_date") == b.s("date")
-        }) {
+        } else if selection
+            .parse::<i64>()
+            .is_ok_and(|id| snapshots.contains(&(id, b.s("date"))))
+        {
             "existing_daily_balances_preserved"
         } else {
             "new_balances"
@@ -913,33 +950,20 @@ pub async fn tiller_preview(conn: &mut PgConnection, batch: &Value, l: &Ledger) 
     }
     let mut rows = vec![];
     for mut row in array(&data["transactions"]) {
-        let existing = l.transactions.iter().find(|t| {
-            t.s("source") == "import"
-                && t.s("source_transaction_id") == row.s("source_transaction_id")
-        });
-        if existing.is_some_and(|t| t.s("iso_currency_code") != currency) {
-            errors.push(json!(
-                "Workbook currency differs from previously imported transactions."
-            ))
-        };
+        let existing = by_source.get(row.s("source_transaction_id"));
+        if let Some(t) = existing.filter(|t| t.s("iso_currency_code") != currency) {
+            previous_currencies.insert(t.s("iso_currency_code"));
+        }
         let provider_id = row["metadata"].s("Transaction ID");
-        let conflict = existing.is_none()
-            && !provider_id.is_empty()
-            && l.transactions.iter().any(|t| {
-                t.s("source") == "import"
-                    && t["raw_payload"]["tiller"].s("Transaction ID") == provider_id
-            });
+        let conflict =
+            existing.is_none() && !provider_id.is_empty() && provider_ids.contains(provider_id);
         let mapped = selections
             .s(row.s("account_key"))
             .parse::<i64>()
             .unwrap_or(0);
         let mut reason = None;
-        for t in &l.transactions {
-            if t.id("parent_id") != 0
-                || t.s("iso_currency_code") != currency
-                || t.dec("amount") != row.dec("amount")
-                || t.s("source_transaction_id") == row.s("source_transaction_id")
-            {
+        for t in by_amount.get(&row.dec("amount")).into_iter().flatten() {
+            if t.s("source_transaction_id") == row.s("source_transaction_id") {
                 continue;
             }
             if mapped != 0
@@ -976,6 +1000,15 @@ pub async fn tiller_preview(conn: &mut PgConnection, batch: &Value, l: &Ledger) 
         row["duplicate"] = json!(!conflict && reason.is_some());
         row["reason"] = json!(reason);
         rows.push(row);
+    }
+    if !previous_currencies.is_empty() {
+        let expected = previous_currencies
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        errors.push(json!(format!(
+            "Workbook currency ({currency}) differs from previously imported data ({expected}). Check the currency and update the preview."
+        )));
     }
     let mut summary = json!({"transactions":rows.len(),"ready":rows.iter().filter(|r|!r.flag("existing")&&!r.flag("duplicate")&&!r.flag("conflict")).count(),"already_imported":rows.iter().filter(|r|r.flag("existing")).count(),"duplicates":rows.iter().filter(|r|r.flag("duplicate")&&!r.flag("existing")).count(),"changed_transactions":rows.iter().filter(|r|r.flag("conflict")).count(),"daily_balances":balance_rows.len(),"balance_observations":array(&data["balances"]).len(),"accounts":sources.len(),"categories":array(&data["categories"]).len()});
     for b in &balance_rows {
@@ -1276,11 +1309,8 @@ async fn commit_tiller(conn: &mut PgConnection, batch: &Value, l: &Ledger) -> Re
             );
             changed_assets.insert(asset);
         } else if let Some(account) = account_map[b.s("account_key")] {
-            let exists = l
-                .snapshots
-                .iter()
-                .any(|s| s.id("account_id") == account && s.s("as_of_date") == b.s("date"));
-            if exists {
+            // commit_tiller rebuilds the preview against this transaction's ledger.
+            if b.s("status") == "existing_daily_balances_preserved" {
                 increment(&mut result, "existing_daily_balances_preserved")
             } else {
                 db::save(conn,"balance_snapshots",l.user,None,json!({"account_id":account,"as_of_date":b["date"],"current_balance":b["balance"],"iso_currency_code":currency,"import_metadata":b})).await?;
@@ -1413,4 +1443,65 @@ pub async fn handle(state: &AppState, user: i64, path: &str, input: Input) -> Re
             "Import preview updated."
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_recognizes_imports_and_preserves_existing_balances() {
+        let data = json!({
+            "accounts":[{"key":"checking","class":"Asset"}],
+            "transactions":[
+                {"source_transaction_id":"known","amount":"1","name":"Edited"},
+                {"source_transaction_id":"changed","amount":"2","metadata":{"Transaction ID":"bank-1"}},
+                {"source_transaction_id":"other","amount":"3.00","date":"2026-01-10","name":"Store"},
+                {"source_transaction_id":"new","amount":"4","date":"2026-01-11","name":"Store"}
+            ],
+            "balances":[
+                {"account_key":"checking","date":"2026-01-01","timestamp":"1","row":1,"balance":"110"},
+                {"account_key":"checking","date":"2026-01-01","timestamp":"1","row":2,"balance":"120"},
+                {"account_key":"checking","date":"2026-01-02","timestamp":"2","row":3,"balance":"100"}
+            ]
+        });
+        let ledger = Ledger {
+            accounts: vec![
+                json!({"id":1,"import_source_key":"tiller:checking","iso_currency_code":"USD"}),
+            ],
+            snapshots: vec![
+                json!({"account_id":1,"as_of_date":"2026-01-01","current_balance":"90"}),
+            ],
+            transactions: vec![
+                json!({"source":"import","source_transaction_id":"known","iso_currency_code":"USD",
+                       "raw_payload":{"tiller":{"Transaction ID":"bank-1"}}}),
+                json!({"source":"plaid","iso_currency_code":"USD","amount":"3","date":"2026-01-03","name":"Store"}),
+                json!({"source":"manual","iso_currency_code":"EUR","amount":"4","date":"2026-01-11","name":"Store"}),
+                json!({"source":"manual","iso_currency_code":"USD","amount":"4","date":"2026-01-11","name":"Store","parent_id":7}),
+            ],
+            ..Default::default()
+        };
+        let preview = preview_workbook(&data, &json!({}), "USD", &ledger, &[], &[]).unwrap();
+        assert_eq!(preview["errors"], json!([]));
+        let summary = &preview["summary"];
+        for key in [
+            "already_imported",
+            "changed_transactions",
+            "duplicates",
+            "ready",
+            "existing_daily_balances_preserved",
+            "new_balances",
+        ] {
+            assert_eq!(summary[key], 1, "{key}");
+        }
+        assert_eq!(preview["balances"][0]["balance"], "120");
+        assert_eq!(preview["rows"][1]["conflict"], true);
+        assert_eq!(preview["rows"][2]["duplicate"], true);
+
+        let wrong_currency = preview_workbook(&data, &json!({}), "EUR", &ledger, &[], &[]).unwrap();
+        let errors = wrong_currency["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].as_str().unwrap().contains("USD"));
+        assert!(errors[0].as_str().unwrap().contains("EUR"));
+    }
 }

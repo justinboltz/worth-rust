@@ -48,6 +48,23 @@ fn csv_replay_recognizes_distinct_occurrences_of_identical_rows() {
 }
 
 #[test]
+fn csv_duplicate_check_uses_posted_date_amount_and_currency_and_skips_split_lines() {
+    let mut split = t(1, "Fare", "2.30", "2026-01-02");
+    split["parent_id"] = json!(7);
+    let mut foreign = t(2, "Fare", "2.30", "2026-01-02");
+    foreign["iso_currency_code"] = json!("CAD");
+    let mut ledger = Ledger {
+        transactions: vec![split, foreign, t(3, "Fare", "2.30", "2026-01-03")],
+        ..Default::default()
+    };
+    let batch = json!({"csv_text":"date,description,amount\n2026-01-02,Fare,2.30\n","settings":{}});
+    assert!(!imports::csv_preview(&batch, &ledger).unwrap()["rows"][0].flag("duplicate"));
+    ledger.transactions.push(t(4, "Ride", "2.3", "2026-01-02"));
+    let preview = imports::csv_preview(&batch, &ledger).unwrap();
+    assert!(preview["rows"][0].flag("duplicate"));
+    assert!(!preview["rows"][0].flag("existing"));
+}
+#[test]
 fn splits_inherit_parent_exclusions() {
     let mut parent = t(1, "Purchase", "100", "2026-11-01");
     parent["is_split"] = json!(true);
@@ -337,6 +354,47 @@ fn tiller_reads_cached_cells_overrides_and_stable_ids() {
     assert_eq!(data["balances"].as_array().unwrap().len(), 4);
     let again = imports::read_tiller(include_bytes!("fixtures/tiller.xlsx").to_vec()).unwrap();
     assert_eq!(data, again);
+}
+#[test]
+fn tiller_distinguishes_a_cached_empty_string_from_a_missing_formula_result() {
+    use std::io::{Cursor, Read, Write};
+    use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    fn workbook(cell: &str) -> Vec<u8> {
+        let mut source =
+            ZipArchive::new(Cursor::new(include_bytes!("fixtures/tiller.xlsx"))).unwrap();
+        let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+        for index in 0..source.len() {
+            let mut file = source.by_index(index).unwrap();
+            if file.name() == "xl/worksheets/sheet1.xml" {
+                let mut xml = String::new();
+                file.read_to_string(&mut xml).unwrap();
+                let original = r#"<c r="E2"><v>0</v></c>"#;
+                assert!(xml.contains(original));
+                output
+                    .start_file(file.name(), SimpleFileOptions::default())
+                    .unwrap();
+                output
+                    .write_all(xml.replace(original, cell).as_bytes())
+                    .unwrap();
+            } else {
+                output.raw_copy_file(file).unwrap();
+            }
+        }
+        output.finish().unwrap().into_inner()
+    }
+    let blank = workbook(r#"<c r="E2" t="str"><f>IF(1,"",0)</f><v/></c>"#);
+    assert_eq!(imports::read_tiller(blank).unwrap()["errors"], json!([]));
+    for cell in [
+        r#"<c r="E2" t="str"><f>IF(1,"",0)</f></c>"#,
+        r#"<c r="E2"><f>1+2</f><v/></c>"#,
+    ] {
+        let err = imports::read_tiller(workbook(cell)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Categories!E2 has no saved formula result")
+        );
+    }
 }
 #[test]
 fn templates_compile() {

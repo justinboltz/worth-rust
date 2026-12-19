@@ -225,6 +225,10 @@ impl Ledger {
         self.categories.iter().find(|v| v.id("id") == id)
     }
     pub fn transaction(&self, id: i64) -> Option<&Value> {
+        // A missing parent_id reads as zero. Top-level rows never need a parent lookup.
+        if id == 0 {
+            return None;
+        }
         self.transactions.iter().find(|v| v.id("id") == id)
     }
     pub fn tracked(&self, t: &Value) -> bool {
@@ -340,12 +344,11 @@ impl Ledger {
         } else {
             t.id("id")
         });
-        for flag in FLAGS {
-            if self
-                .transaction(t.id("parent_id"))
-                .is_some_and(|p| p.flag(flag))
-            {
-                v[flag] = json!(true)
+        if let Some(parent) = self.transaction(t.id("parent_id")) {
+            for flag in FLAGS {
+                if parent.flag(flag) {
+                    v[flag] = json!(true)
+                }
             }
         }
         v
