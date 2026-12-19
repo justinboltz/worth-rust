@@ -43,14 +43,24 @@ final class WorthUITests: XCTestCase {
         tap(web.links["Create an account"])
         let email = UUID().uuidString.lowercased() + "@example.test"
         let password = UUID().uuidString.lowercased()
-        tap(web.textFields.firstMatch)
-        web.textFields.firstMatch.typeText(email)
+        let emailField = web.textFields["Email"]
+        tap(emailField)
+        // On a new simulator the keyboard can queue input past typeText's
+        // return. Keep focus here until WebKit has received the whole address.
+        let typingTip = app.staticTexts.matching(NSPredicate(
+            format: "label BEGINSWITH 'Speed up your typing by sliding your finger'"
+        )).firstMatch
+        if typingTip.exists { tap(app.buttons["Continue"].firstMatch) }
+        emailField.typeText(email)
+        let enteredEmail = web.textFields.matching(NSPredicate(format: "value == %@", email)).firstMatch
+        XCTAssertTrue(enteredEmail.waitForExistence(timeout: 30), "Keyboard did not finish email entry")
+        if typingTip.exists { tap(app.buttons["Continue"].firstMatch) }
         for index in 0...1 {
             let field = web.secureTextFields.element(boundBy: index)
             tap(field)
             field.typeText(password)
         }
-        tap(web.buttons["Create an account"])
+        tapInPage(web.buttons["Create an account"])
         XCTAssertTrue(web.staticTexts["Overview"].waitForExistence(timeout: 15))
         capture("Overview")
         tap(app.buttons["Worth Transactions"])
