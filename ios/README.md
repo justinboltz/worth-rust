@@ -42,9 +42,11 @@ browser routing, CSV contents, split precision and correction, Excel and CSV
 multipart uploads, repeat import, bulk selection and twelve signed-in screens
 at 320, 390 and 844 points. It supplies files to the HTML form programmatically.
 The simulator UI suite covers account creation, native toolbar navigation,
-a manual transaction, opening and cancelling the export picker and cold launch.
+rotation during amount entry, the saved amount in the ledger, opening and
+cancelling the export picker and cold launch. It attaches screenshots of the
+synthetic overview and ledger to the Xcode test result.
 Use the Files picker manually for the two sample files in `tests/fixtures`,
-verify the saved CSV in Files, try rotation with the keyboard open and check
+verify the saved CSV in Files and check
 the privacy cover in the app switcher before a device release.
 
 ## Hosting and security
