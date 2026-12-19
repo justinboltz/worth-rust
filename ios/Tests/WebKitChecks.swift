@@ -7,6 +7,29 @@ import XCTest
 
 final class WorthEngineTests: XCTestCase {
     @MainActor
+    func testOnlyWebKitUploadCopiesAreRemoved() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let original = root.appendingPathComponent("Documents")
+        let copy = root.appendingPathComponent("WKFileUploadPanel-sample")
+        for directory in [original, copy] {
+            try files.createDirectory(at: directory, withIntermediateDirectories: false)
+            try Data("sample".utf8).write(to: directory.appendingPathComponent("mint.csv"))
+        }
+        let link = root.appendingPathComponent("WKFileUploadPanel-link")
+        try files.createSymbolicLink(at: link, withDestinationURL: original)
+        let unrelated = root.appendingPathComponent("WKFileUploadPanel-not-a-folder")
+        try Data().write(to: unrelated)
+        WorthBrowser.clearUploadCopies(in: root)
+        XCTAssertFalse(files.fileExists(atPath: copy.path))
+        XCTAssertTrue(files.fileExists(atPath: link.path))
+        XCTAssertTrue(files.fileExists(atPath: unrelated.path))
+        XCTAssertEqual(try Data(contentsOf: original.appendingPathComponent("mint.csv")), Data("sample".utf8))
+    }
+
+    @MainActor
     func testDisposableLedger() async throws {
         guard let endpoint = Endpoint.configured, endpoint.isSimulatorTest else {
             throw XCTSkip("Run bin/ios test to use an isolated server and simulator.")

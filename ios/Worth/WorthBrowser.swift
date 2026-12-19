@@ -53,7 +53,30 @@ final class WorthBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         web.allowsBackForwardNavigationGestures = false
         // Only one app window. Clean a partial download left by a forced quit.
         try? FileManager.default.removeItem(at: staging)
+        #if os(iOS)
+        Self.clearUploadCopies(in: FileManager.default.temporaryDirectory)
+        #endif
     }
+
+    #if os(iOS)
+    // WKWebView can leave local copies of picked files even after sign-out.
+    // A committed navigation has replaced the old form. Never remove a file
+    // while the user is still choosing it or a request is in flight.
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        Self.clearUploadCopies(in: FileManager.default.temporaryDirectory)
+    }
+
+    static func clearUploadCopies(in directory: URL) {
+        let manager = FileManager.default
+        guard let entries = try? manager.contentsOfDirectory(at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return }
+        for entry in entries where entry.lastPathComponent.hasPrefix("WKFileUploadPanel-") {
+            guard let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink == false else { continue }
+            try? manager.removeItem(at: entry)
+        }
+    }
+    #endif
 
     func start() {
         if web.url == nil && !busy && !unavailable { load(endpoint.root) }
