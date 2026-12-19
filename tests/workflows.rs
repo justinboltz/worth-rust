@@ -895,6 +895,10 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     ] {
         let html = a.get(path).await;
         assert!(html.contains("Worth"), "{path}");
+        if path == "/imports/new" {
+            // Android requires a MIME type first and may identify CSV with its legacy alias.
+            assert!(html.contains(r#"accept="text/csv,text/comma-separated-values,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.csv,.xlsx""#));
+        }
         assert!(!html.contains("test-token"));
         assert!(!html.contains("password_digest"));
     }
