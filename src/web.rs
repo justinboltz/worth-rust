@@ -486,9 +486,10 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     response
         .headers_mut()
         .insert("x-content-type-options", "nosniff".parse().unwrap());
+    // A no-referrer policy suppresses Origin on native form submissions.
     response
         .headers_mut()
-        .insert("referrer-policy", "no-referrer".parse().unwrap());
+        .insert("referrer-policy", "same-origin".parse().unwrap());
     response
         .headers_mut()
         .insert("x-frame-options", "DENY".parse().unwrap());

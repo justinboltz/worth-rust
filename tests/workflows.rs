@@ -897,6 +897,7 @@ async fn session_controls(pool: &PgPool) -> Result<()> {
         assert!(cookie.contains(flag));
     }
     assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["referrer-policy"], "same-origin");
     browser.signup("control@example.test").await;
     for origin in ["http://localhost:3001", "https://other.example", "null"] {
         let response = app
