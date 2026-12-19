@@ -103,6 +103,11 @@ async fn post(state: &AppState, path: &str, mut body: Value) -> Result<Value> {
 }
 pub async fn enqueue(state: &AppState, user: i64, item: i64) -> Result<bool> {
     let mut tx = state.pool.begin().await?;
+    let inserted = enqueue_in(&mut tx, user, item).await?;
+    tx.commit().await?;
+    Ok(inserted)
+}
+async fn enqueue_in(tx: &mut PgConnection, user: i64, item: i64) -> Result<bool> {
     let found: Option<i64> =
         sqlx::query_scalar("SELECT id FROM plaid_items WHERE user_id=$1 AND id=$2 FOR UPDATE")
             .bind(user)
@@ -123,7 +128,6 @@ pub async fn enqueue(state: &AppState, user: i64, item: i64) -> Result<bool> {
         .execute(&mut *tx)
         .await?;
     }
-    tx.commit().await?;
     Ok(inserted)
 }
 // Institution metadata is shared by multiple users. Only accept the bank's
@@ -186,8 +190,14 @@ pub async fn api(state: &AppState, user: i64, path: &str, p: &Value) -> Result<R
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("Plaid account list missing"))?;
         upsert_accounts(&mut tx, user, item.id("id"), rows).await?;
+        // A relink replaces the credential and any job using the old one.
+        // Publish the item, accounts and initial refresh in one transaction.
+        sqlx::query("DELETE FROM sync_jobs WHERE plaid_item_id=$1")
+            .bind(item.id("id"))
+            .execute(&mut *tx)
+            .await?;
+        enqueue_in(&mut tx, user, item.id("id")).await?;
         tx.commit().await?;
-        enqueue(state, user, item.id("id")).await?;
         return Ok(
             Json(json!({"plaid_item":{"id":item.id("id")},"accounts":rows.len()})).into_response(),
         );
@@ -205,7 +215,9 @@ pub async fn api(state: &AppState, user: i64, path: &str, p: &Value) -> Result<R
             }
             let job:Value=sqlx::query_scalar("UPDATE sync_jobs SET locked_at=now(),attempts=attempts+1 WHERE plaid_item_id=$1 AND locked_at IS NULL RETURNING to_jsonb(sync_jobs)").bind(id).fetch_optional(&state.pool).await?.ok_or_else(||anyhow::anyhow!("Refresh already started in background"))?;
             let result = run_job(state, &job).await;
-            finish_job(state, &job, &result).await?;
+            if result.is_err() {
+                record_failure(state, &job).await?;
+            }
             return Ok(Json(result?).into_response());
         }
         return Ok((StatusCode::ACCEPTED,Json(json!({"enqueued":enqueued,"status":if enqueued{"enqueued"}else{"busy"},"plaid_item":{"id":id}}))).into_response());
@@ -308,6 +320,7 @@ async fn run_job(state: &AppState, job: &Value) -> Result<Value> {
         let mut modified = vec![];
         let mut removed = vec![];
         let mut retry = false;
+        let mut pages = std::collections::HashSet::new();
         loop {
             let mut body = json!({"access_token":token,"count":500});
             if !cursor.is_empty() {
@@ -345,6 +358,9 @@ async fn run_job(state: &AppState, job: &Value) -> Result<Value> {
             if !response.flag("has_more") {
                 break;
             }
+            if !pages.insert(cursor.clone()) || cursor == item.s("cursor") {
+                bail!("Bank sync did not advance. Worth will retry later.")
+            }
         }
         if retry {
             continue;
@@ -362,6 +378,8 @@ async fn run_job(state: &AppState, job: &Value) -> Result<Value> {
     {
         bail!("Refresh request superseded")
     };
+    // A reclaimed attempt must never publish data from its predecessor.
+    settle_claim(&mut tx, job, true).await?;
     upsert_accounts(
         &mut tx,
         user,
@@ -398,26 +416,60 @@ async fn run_job(state: &AppState, job: &Value) -> Result<Value> {
         json!({"plaid_item":{"id":item.id("id")},"added":added.len(),"modified":modified.len(),"removed":removed.len()}),
     )
 }
-async fn finish_job(state: &AppState, job: &Value, result: &Result<Value>) -> Result<()> {
+async fn record_failure(state: &AppState, job: &Value) -> Result<()> {
     let mut tx = state.pool.begin().await?;
-    if result.is_ok() || job.id("attempts") >= 5 {
-        sqlx::query("DELETE FROM sync_jobs WHERE id=$1 AND request_token=$2")
-            .bind(job.id("id"))
-            .bind(job.s("request_token"))
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("UPDATE plaid_items SET sync_requested_at=NULL,sync_request_token=NULL,status=CASE WHEN $1 THEN status ELSE 'errored' END WHERE id=$2 AND sync_request_token=$3").bind(result.is_ok()).bind(job.id("plaid_item_id")).bind(job.s("request_token")).execute(&mut *tx).await?;
-    } else {
-        sqlx::query("UPDATE sync_jobs SET locked_at=NULL,available_at=now()+interval '1 minute'*attempts,last_error='Refresh failed; retry scheduled' WHERE id=$1 AND request_token=$2").bind(job.id("id")).bind(job.s("request_token")).execute(&mut *tx).await?;
-        sqlx::query(
-            "UPDATE plaid_items SET status='errored' WHERE id=$1 AND sync_request_token=$2",
-        )
-        .bind(job.id("plaid_item_id"))
-        .bind(job.s("request_token"))
-        .execute(&mut *tx)
-        .await?;
-    }
+    settle_claim(&mut tx, job, false).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+// Take locks in the same order as enqueue. On success, removal of the job,
+// balances, transactions and the sync cursor all commit or roll back together.
+async fn settle_claim(conn: &mut PgConnection, job: &Value, success: bool) -> Result<()> {
+    let item = job.id("plaid_item_id");
+    let token = job.s("request_token");
+    let current: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM plaid_items
+        WHERE id=$1 AND sync_request_token=$2 FOR UPDATE",
+    )
+    .bind(item)
+    .bind(token)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if current.is_none() {
+        bail!("Refresh request superseded");
+    }
+    // request_token spans retries. attempts identifies which worker holds this lease.
+    let done = success || job.id("attempts") >= 5;
+    let sql = if done {
+        "DELETE FROM sync_jobs WHERE id=$1 AND plaid_item_id=$2 AND request_token=$3
+          AND attempts=$4 AND locked_at IS NOT NULL"
+    } else {
+        "UPDATE sync_jobs SET locked_at=NULL,available_at=now()+interval '1 minute'*attempts,
+         last_error='Refresh failed. Retry scheduled.' WHERE id=$1 AND plaid_item_id=$2 AND request_token=$3
+         AND attempts=$4 AND locked_at IS NOT NULL"
+    };
+    let changed = sqlx::query(sql)
+        .bind(job.id("id"))
+        .bind(item)
+        .bind(token)
+        .bind(job.id("attempts"))
+        .execute(&mut *conn)
+        .await?;
+    if changed.rows_affected() != 1 {
+        bail!("Refresh attempt superseded");
+    }
+    sqlx::query(
+        "UPDATE plaid_items SET
+        sync_requested_at=CASE WHEN $1 THEN NULL ELSE sync_requested_at END,
+        sync_request_token=CASE WHEN $1 THEN NULL ELSE sync_request_token END,
+        status=CASE WHEN $2 THEN status ELSE 'errored' END WHERE id=$3",
+    )
+    .bind(done)
+    .bind(success)
+    .bind(item)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 pub async fn worker(state: AppState) {
@@ -430,10 +482,10 @@ pub async fn worker(state: AppState) {
                     tracing::warn!(
                         job_id = job.id("id"),
                         "Bank refresh failed; see connection status"
-                    )
-                };
-                if finish_job(&state, &job, &result).await.is_err() {
-                    tracing::error!("Unable to update bank refresh job")
+                    );
+                    if record_failure(&state, &job).await.is_err() {
+                        tracing::warn!("Bank refresh lease ended or update failed")
+                    }
                 }
             }
             Ok(None) => {
@@ -450,6 +502,76 @@ pub async fn worker(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires disposable WORTH_TEST_ADMIN_URL"]
+    async fn refresh_attempts_are_atomic_and_exclusive() -> Result<()> {
+        use sqlx::Connection;
+        let mut conn = PgConnection::connect(&std::env::var("WORTH_TEST_ADMIN_URL")?).await?;
+        // No provider or permanent tables involved. Require a private temporary schema.
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE plaid_items(id bigint, sync_request_token text,
+             status text, sync_requested_at timestamptz);
+            CREATE TEMP TABLE sync_jobs(id bigint, plaid_item_id bigint, request_token text,
+             attempts integer, locked_at timestamptz, available_at timestamptz, last_error text);
+            SET search_path TO pg_temp;
+            INSERT INTO plaid_items VALUES(7,'request','active',now());
+            INSERT INTO sync_jobs VALUES(41,7,'request',2,now(),now(),NULL);",
+        )
+        .execute(&mut conn)
+        .await?;
+        let mut claim = json!({"id":41,"plaid_item_id":7,"request_token":"request","attempts":1});
+        for success in [true, false] {
+            let mut tx = conn.begin().await?;
+            assert!(settle_claim(&mut tx, &claim, success).await.is_err());
+            tx.rollback().await?;
+        }
+        claim["attempts"] = json!(2);
+        let mut tx = conn.begin().await?;
+        settle_claim(&mut tx, &claim, true).await?;
+        tx.rollback().await?; // Simulate a failed ledger write after claiming.
+        let pending="SELECT count(*) FROM sync_jobs j JOIN plaid_items p ON p.id=j.plaid_item_id
+            AND p.sync_request_token=j.request_token WHERE j.locked_at IS NOT NULL AND p.status='active'";
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(pending)
+                .fetch_one(&mut conn)
+                .await?,
+            1
+        );
+        let mut tx = conn.begin().await?;
+        settle_claim(&mut tx, &claim, false).await?;
+        tx.commit().await?;
+        let paused: bool =
+            sqlx::query_scalar("SELECT locked_at IS NULL AND available_at>now() FROM sync_jobs")
+                .fetch_one(&mut conn)
+                .await?;
+        assert!(paused);
+        let mut tx = conn.begin().await?;
+        assert!(settle_claim(&mut tx, &claim, true).await.is_err());
+        tx.rollback().await?;
+        for (attempt, success) in [(5, false), (3, true)] {
+            let mut tx = conn.begin().await?;
+            sqlx::query("UPDATE sync_jobs SET attempts=$1,locked_at=now()")
+                .bind(attempt)
+                .execute(&mut *tx)
+                .await?;
+            claim["attempts"] = json!(attempt);
+            settle_claim(&mut tx, &claim, success).await?;
+            let finished: bool = sqlx::query_scalar(
+                "SELECT sync_request_token IS NULL AND sync_requested_at IS NULL
+               AND NOT EXISTS (SELECT FROM sync_jobs) FROM plaid_items",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            assert!(finished);
+            if success {
+                tx.commit().await?
+            } else {
+                tx.rollback().await?
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn institution_must_belong_to_the_exchanged_item() -> Result<()> {
         let mut accounts = json!({"item":{"item_id":"bank-item","institution_id":"bank-id","institution_name":"Test bank"}});

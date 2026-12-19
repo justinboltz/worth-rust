@@ -875,7 +875,15 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
             .flag("tracked")
     );
     drop(conn);
-    assert!(plaid::enqueue(&state, user, item.id("id")).await?);
+    let refresh = || plaid::enqueue(&state, user, item.id("id"));
+    let (one, two, three, four) = tokio::join!(refresh(), refresh(), refresh(), refresh());
+    assert_eq!(
+        [one?, two?, three?, four?]
+            .into_iter()
+            .filter(|v| *v)
+            .count(),
+        1
+    );
     assert!(!plaid::enqueue(&state, user, item.id("id")).await?);
     assert!(plaid::enqueue(&state, second, item.id("id")).await.is_err());
     for path in [

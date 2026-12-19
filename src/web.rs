@@ -100,6 +100,7 @@ impl AppState {
             allow_signup: true,
             webauthn: None,
             http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(40))
                 .build()?,
         })
