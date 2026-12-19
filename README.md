@@ -11,7 +11,9 @@ for the optional Rails comparison/import tools and the proof checker.
 
 ## Run beside Rails
 
-Prerequisites: Rust 1.88, PostgreSQL 16+, and the `psql`/`createdb` command-line tools.
+Local builds use Rust 1.88, PostgreSQL 16+, the `psql` and `createdb` tools,
+OpenSSL development headers and pkg-config. See the [security review](docs/security.md)
+for authentication, deployment settings and open risks.
 
 ```sh
 bin/setup
@@ -35,8 +37,8 @@ rejects a `DATABASE_URL` whose database name does not start with `worth_rust_`.
 `bin/setup` generates a local encryption key and a private `.env`. For a remote
 PostgreSQL server, create your `worth_rust_*` database yourself, copy `.env.example`
 to `.env`, set `DATABASE_URL` and `WORTH_ENCRYPTION_KEY`, then use `bin/dev`.
-The app applies embedded SQL migrations at startup. Back up the database and its
-encryption key together; losing the key makes bank tokens unreadable.
+The app applies embedded SQL migrations at startup. Keep encrypted database backups and a
+separately protected copy of the encryption key. Both are needed to recover bank tokens.
 
 To use Docker, generate `.env` first (`cp .env.example .env` and set an encryption
 key with `openssl rand -base64 32`), then run `docker compose up --build`.
@@ -95,8 +97,22 @@ These comparisons are expected to diverge after you intentionally edit either ap
 - An Android Hotwire Native wrapper using the same pages. See [android/README.md](android/README.md).
 
 See [docs/comparison.md](docs/comparison.md) for source mapping, validation and
-intentional differences. The HTTP paths largely follow Rails; this is a web app,
-not a complete public REST API. Only the Plaid endpoints are JSON APIs.
+intentional differences. The HTTP paths largely follow Rails. Plaid and passkey
+ceremonies use JSON endpoints for the web client.
+
+## Optional two-step sign-in
+
+Set `WORTH_ORIGIN=http://localhost:3001` in a local development environment and use
+that exact address. Hosted use requires the exact HTTPS origin and `COOKIE_SECURE=true`.
+Restart Worth to load the setting. In **My account → Account security**, enter your
+current password and choose **Enable with a passkey**. Register a second passkey
+on an independent device or security key immediately.
+
+After enrollment, each new sign-in requires your password and a verified passkey.
+Your device may use a fingerprint, face recognition or a PIN. Worth receives a
+WebAuthn response and never receives biometric data. **Losing every passkey locks
+you out.** There is no password-only reset or recovery code. See the
+[rollout and recovery notes](docs/security.md) before enabling this on a hosted account.
 
 ## Bank configuration
 
