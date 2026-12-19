@@ -38,11 +38,6 @@ impl AppState {
                 "DATABASE_URL must use a separate worth_rust_* database. Never point Rust at the Rails database."
             )
         }
-        let pool = PgPoolOptions::new()
-            .max_connections(10)
-            .connect(&url)
-            .await?;
-        db::initialize(&pool).await?;
         let key = STANDARD.decode(std::env::var("WORTH_ENCRYPTION_KEY").map_err(|_| {
             anyhow::anyhow!(
                 "Set WORTH_ENCRYPTION_KEY to a base64-encoded 32-byte key; see bin/setup"
@@ -51,6 +46,12 @@ impl AppState {
         let encryption_key: [u8; 32] = key
             .try_into()
             .map_err(|_| anyhow::anyhow!("WORTH_ENCRYPTION_KEY must decode to 32 bytes"))?;
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect(&url)
+            .await?;
+        db::initialize(&pool).await?;
         Self::new(
             pool,
             encryption_key,
@@ -109,8 +110,29 @@ impl AppState {
         })
     }
 }
+async fn health(State(state): State<AppState>) -> Response {
+    let ready = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sqlx::query("SELECT 1").execute(&state.pool),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    let (status, body) = if ready {
+        (StatusCode::OK, "OK")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "Unavailable")
+    };
+    (
+        status,
+        [("x-worth-runtime", "rust"), ("cache-control", "no-store")],
+        body,
+    )
+        .into_response()
+}
 pub fn router(state: AppState) -> Router {
-    Router::new().route("/up",get(||async{"OK"})).nest_service("/assets",tower_http::services::ServeDir::new(state.asset_root.join("static")))
+    Router::new().route("/up",get(health)).nest_service("/assets",tower_http::services::ServeDir::new(state.asset_root.join("static")))
     .route("/icon.png",get(||async{([(header::CONTENT_TYPE,"image/png")],include_bytes!("../static/icon.png").as_slice())}))
     .route("/icon.svg",get(||async{([(header::CONTENT_TYPE,"image/svg+xml")],include_str!("../static/icon.svg"))}))
     .route("/manifest.json",get(||async{axum::Json(json!({"name":"Worth","short_name":"Worth","start_url":"/","display":"standalone","theme_color":"#008d82","background_color":"#f4f7f6","icons":[{"src":"/icon.png","sizes":"512x512","type":"image/png"}]}))}))

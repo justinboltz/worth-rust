@@ -98,6 +98,12 @@ See [docs/comparison.md](docs/comparison.md) for source mapping, validation and
 intentional differences. The HTTP paths largely follow Rails; this is a web app,
 not a complete public REST API. Only the Plaid endpoints are JSON APIs.
 
+## Hosted deployment
+
+See [docs/hosting.md](docs/hosting.md) and `render.yaml` for replacing the existing
+Rails deployment while retaining its URL and a separate database for rollback.
+The configuration is prepared; deployment requires checking the live hosting account.
+
 ## Bank configuration
 
 Set `PLAID_CLIENT_ID`, `PLAID_SECRET`, and `PLAID_ENV` (`sandbox`, `development`, or

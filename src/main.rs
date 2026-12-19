@@ -8,17 +8,18 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "worth=info,tower_http=info".into()),
         )
         .init();
+    let bind = worth::hosting::bind_address(
+        std::env::var("BIND_ADDRESS").ok().as_deref(),
+        std::env::var("PORT").ok().as_deref(),
+    )?;
     let state = worth::web::AppState::from_env().await?;
-    let bind = std::env::var("BIND_ADDRESS").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .context("binding Worth server")?;
     tracing::info!(%bind, "Worth is ready");
     let worker = tokio::spawn(worth::plaid::worker(state.clone()));
     axum::serve(listener, worth::web::router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(worth::hosting::shutdown_signal())
         .await?;
     worker.abort();
     Ok(())
