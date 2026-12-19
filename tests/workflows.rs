@@ -906,6 +906,31 @@ async fn passkey_workflow(pool: &PgPool) -> Result<()> {
         )
         .await;
     assert!(owner.get("/password/edit").await.contains("Passkey 2"));
+    sqlx::query(
+        "UPDATE web_sessions SET verified_at=now()-interval '6 minutes' WHERE token_hash=$1",
+    )
+    .bind(domain::hash(owner.cookie.split_once('=').unwrap().1))
+    .execute(pool)
+    .await?;
+    owner
+        .api("remove", remove.clone(), StatusCode::FORBIDDEN)
+        .await;
+    owner.save("/sign_out", &[]).await;
+    owner.get("/sign_in").await;
+    assert_eq!(owner.save("/sign_in", &login).await, "/sign_in/passkey");
+    owner.get("/sign_in/passkey").await;
+    let options = owner.api("login/start", json!({}), StatusCode::OK).await;
+    let assertion = backup
+        .do_authentication(origin.clone(), serde_json::from_value(options)?)
+        .unwrap();
+    owner
+        .api(
+            "login/finish",
+            json!({"credential":assertion}),
+            StatusCode::OK,
+        )
+        .await;
+    owner.get("/password/edit").await;
     owner.api("remove", remove, StatusCode::OK).await;
     owner.denied().await;
     owner.get("/sign_in").await;
@@ -958,6 +983,38 @@ async fn passkey_workflow(pool: &PgPool) -> Result<()> {
             )
             .await,
         "/sign_in/passkey"
+    );
+    owner.denied().await;
+    owner.get("/sign_in/passkey").await;
+    sqlx::query(
+        "UPDATE passkey_challenges SET expires_at=now()-interval '1 minute' WHERE session_hash=$1",
+    )
+    .bind(domain::hash(owner.cookie.split_once('=').unwrap().1))
+    .execute(pool)
+    .await?;
+    owner
+        .api("login/start", json!({}), StatusCode::UNPROCESSABLE_ENTITY)
+        .await;
+    owner
+        .api("login/finish", json!({}), StatusCode::UNPROCESSABLE_ENTITY)
+        .await;
+    owner.denied().await;
+    owner.save("/sign_out", &[]).await;
+    owner.get("/sign_in").await;
+    let new_login = [("email", email), ("password", "a new synthetic password")];
+    assert_eq!(owner.save("/sign_in", &new_login).await, "/sign_in/passkey");
+    owner.get("/sign_in/passkey").await;
+    owner.api("login/start", json!({}), StatusCode::OK).await;
+    // Cancellation must destroy the pending challenge as well as rotating the cookie.
+    let cancelled = domain::hash(owner.cookie.split_once('=').unwrap().1);
+    owner.save("/sign_out", &[]).await;
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM passkey_challenges WHERE session_hash=$1)"
+        )
+        .bind(cancelled)
+        .fetch_one(pool)
+        .await?
     );
     owner.denied().await;
     Ok(())
