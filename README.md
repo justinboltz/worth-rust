@@ -103,6 +103,7 @@ These comparisons are expected to diverge after you intentionally edit either ap
   encrypted tokens, and a PostgreSQL refresh queue with leases and bounded retries.
 - Independent server-side sessions, CSRF protection, password-change invalidation,
   escaped templates, and user-scoped records.
+- An iOS 17+ SwiftUI and WebKit app with a native toolbar, private browsing session, file export and a disposable Simulator test runner. See [ios/README.md](ios/README.md).
 - An Android Hotwire Native wrapper using the same pages. See [android/README.md](android/README.md).
 
 See [docs/comparison.md](docs/comparison.md) for source mapping, validation and

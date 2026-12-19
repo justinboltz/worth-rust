@@ -1,0 +1,154 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "json"
+require "net/http"
+require "open3"
+require "securerandom"
+require "socket"
+require "tmpdir"
+
+ROOT = File.expand_path("..", __dir__)
+Dir.chdir(ROOT)
+MODE = ARGV.shift
+PROJECT = "ios/Worth.xcodeproj"
+DEVELOPER = "/Applications/Xcode.app/Contents/Developer"
+ENV["DEVELOPER_DIR"] ||= DEVELOPER if File.directory?(DEVELOPER)
+
+def run(*command, **options)
+  system(*command, **options, exception: true)
+end
+
+def check
+  run("plutil", "-lint", "#{PROJECT}/project.pbxproj", *Dir["ios/Worth/*.plist"])
+  # Parse iOS-only source even on Macs with only the Command Line Tools.
+  run("swiftc", "-frontend", "-parse", "-target", "arm64-apple-ios17.0-simulator",
+      "-D", "DEBUG", *Dir["ios/{Worth,WorthUITests}/*.swift"], "ios/Tests/WebKitChecks.swift")
+  run("swiftc", "-swift-version", "5", "-warnings-as-errors", "-typecheck", *Dir["ios/Worth/*.swift"])
+  Dir.mktmpdir("worth-check-") do |folder|
+    host = File.join(folder, "endpoints")
+    run("swiftc", "ios/Worth/Endpoint.swift", "ios/Tests/EndpointChecks.swift", "-o", host)
+    run(host)
+  end
+end
+
+def xcode!
+  return if system("xcrun", "--sdk", "iphonesimulator", "--show-sdk-path", out: File::NULL, err: File::NULL) &&
+            system("xcrun", "--find", "simctl", out: File::NULL, err: File::NULL)
+  abort "Install full Xcode and its iOS Simulator runtime. If necessary set DEVELOPER_DIR to Xcode.app/Contents/Developer."
+end
+
+def xcodebuild(destination, action, *settings)
+  run("xcodebuild", "-project", PROJECT, "-scheme", "Worth", "-configuration", "Debug",
+      "-destination", destination, "-derivedDataPath", "tmp/ios-build",
+      "-parallel-testing-enabled", "NO", *settings, action)
+end
+
+def simulator
+  listing, status = Open3.capture2("xcrun", "simctl", "list", "runtimes", "--json")
+  abort "Could not read installed runtimes" unless status.success?
+  runtimes = JSON.parse(listing).fetch("runtimes").select do |item|
+    item["isAvailable"] && item["identifier"].include?(".iOS-") && item["version"].to_i >= 17
+  end
+  runtime = runtimes.max_by { |item| item["version"].split(".").map(&:to_i) }
+  abort "Install an iOS 17 or newer runtime in Xcode Settings → Components." unless runtime
+  devices = runtime.fetch("supportedDeviceTypes", []).select { |d| d["name"].start_with?("iPhone") }
+  device = devices.find { |d| d["name"] == "iPhone 16" } || devices.first
+  abort "No supported iPhone in this runtime" unless device
+  id, status = Open3.capture2("xcrun", "simctl", "create", "Worth QA #{SecureRandom.hex(4)}",
+                              device.fetch("identifier"), runtime.fetch("identifier"))
+  id = id.strip
+  abort "Simulator creation failed" unless status.success? && id.match?(/\A[0-9a-f-]{36}\z/i)
+  begin
+    run("xcrun", "simctl", "bootstatus", id, "-b")
+    yield id
+  ensure
+    system("xcrun", "simctl", "shutdown", id)
+    run("xcrun", "simctl", "delete", id)
+  end
+end
+
+def ready?(port)
+  http = Net::HTTP.new("localhost", port, nil)
+  http.ipaddr = "127.0.0.1"
+  http.open_timeout = http.read_timeout = 1
+  http.get("/ready").code == "200"
+rescue SystemCallError, Timeout::Error, EOFError
+  false
+end
+
+def with_ledger
+  # No ambient PG*, .env, credentials, bank settings or user-supplied server URLs.
+  run("cargo", "build", "--locked", "--bin", "worth")
+  binary = File.expand_path("debug/worth", ENV.fetch("CARGO_TARGET_DIR", "target"))
+  Dir.mktmpdir("worth-ios-", "/tmp") do |dir|
+    data = File.join(dir, "pg")
+    environment = { "PATH" => ENV.fetch("PATH"), "LC_ALL" => "C",
+                    "PGHOST" => dir, "PGPORT" => "5432", "PGUSER" => "worth_qa" }
+    options = { chdir: dir, unsetenv_others: true, out: File::NULL }
+    run(environment, "initdb", "-D", data, "--auth-local=trust", "--auth-host=reject",
+        "--encoding=UTF8", "--no-locale", "-U", "worth_qa", **options)
+    begin
+      run(environment, "pg_ctl", "-D", data, "-l", File.join(dir, "db.log"), "-o",
+          "-c listen_addresses='' -c unix_socket_permissions=0700 -k #{dir} -p 5432",
+          "-w", "start", **options)
+      run(environment, "createdb", "--no-password", "worth_rust_ios_test", **options)
+      port = TCPServer.open("127.0.0.1", 0) { |s| s.addr[1] }
+      origin = "http://localhost:#{port}"
+      settings = { "PATH" => ENV.fetch("PATH"), "WORTH_ASSET_ROOT" => ROOT,
+                   "WORTH_ORIGIN" => origin, "WORTH_ALLOW_SIGNUP" => "true",
+                   "BIND_ADDRESS" => "127.0.0.1:#{port}", "WORTH_ENCRYPTION_KEY" => SecureRandom.base64(32),
+                   "DATABASE_URL" => "postgresql://worth_qa@localhost/worth_rust_ios_test?host=#{dir}" }
+      pid = Process.spawn(settings, binary, **options, err: File.join(dir, "server.log"))
+      150.times do
+        if Process.waitpid(pid, Process::WNOHANG)
+          pid = nil
+          abort "Test server exited during startup"
+        end
+        break if ready?(port)
+        sleep 0.1
+      end
+      abort "Test server failed readiness" unless ready?(port)
+      yield port
+    ensure
+      if pid
+        Process.kill("TERM", pid)
+        Process.waitpid(pid)
+      end
+      if File.exist?(File.join(data, "postmaster.pid"))
+        run(environment, "pg_ctl", "-D", data, "-m", "fast", "-w", "stop", **options)
+      end
+    end
+  end
+end
+
+abort "Unexpected arguments" unless ARGV.empty?
+case MODE
+when "check"
+  check
+when "webkit"
+  check
+  Dir.mktmpdir("worth-webkit-") do |dir|
+    executable = File.join(dir, "WebKitChecks")
+    run("swiftc", "-swift-version", "5", "-warnings-as-errors", "ios/Worth/Endpoint.swift",
+        "ios/Worth/WorthBrowser.swift", "ios/Tests/WebKitChecks.swift", "-o", executable)
+    with_ledger { |port| run(executable, "--disposable", port.to_s) }
+  end
+when "test"
+  xcode!
+  check
+  simulator do |id|
+    with_ledger do |port|
+      xcodebuild("platform=iOS Simulator,id=#{id}", "test", "WORTH_HOST=",
+                 "WORTH_LOCAL_PORT=#{port}", "WORTH_DEBUG_ID=app.worth.mobile.ios.qa")
+    end
+  end
+when "build"
+  xcode!
+  xcodebuild("generic/platform=iOS Simulator", "build")
+when "devices"
+  xcode!
+  run("xcrun", "simctl", "list", "devices", "available")
+else
+  abort "Usage: bin/ios {check|webkit|build|devices|test}"
+end

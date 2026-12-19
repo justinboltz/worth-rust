@@ -1,5 +1,8 @@
 // The authenticator performs local verification. Only the public WebAuthn response leaves it.
 function supportsPasskeys() {
+  // This iOS build has no associated sign-in domain. A WebKit API alone
+  // cannot establish that the host is authorized for this app.
+  if (navigator.userAgent.includes('Worth iOS')) return false;
   return typeof window.PublicKeyCredential?.parseCreationOptionsFromJSON === 'function' &&
     typeof window.PublicKeyCredential?.parseRequestOptionsFromJSON === 'function' &&
     typeof window.PublicKeyCredential?.prototype?.toJSON === 'function' &&
@@ -14,6 +17,11 @@ function showPasskeyAvailability() {
   panel.querySelector('[data-passkey-label]')?.closest('label')?.remove();
   panel.querySelector('[data-passkey-password]')?.closest('label')?.remove();
   panel.querySelectorAll('[data-passkey]').forEach(button => button.remove());
+  if (navigator.userAgent.includes('Worth iOS')) {
+    panel.querySelector('[role=status]').textContent =
+      'Use the compass button in the bottom bar to open Worth in your browser. Sign in there to use passkeys. The app and browser have separate sessions.';
+    return;
+  }
   panel.querySelector('[role=status]').textContent =
     'Passkeys are unavailable in this view. ' +
     (navigator.userAgent.includes('Worth Android')

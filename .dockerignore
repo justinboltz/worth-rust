@@ -3,6 +3,7 @@
 .env.*
 target
 android
+ios
 tmp
 backups
 *.dump
