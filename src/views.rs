@@ -92,7 +92,8 @@ pub async fn page(
         "sign_in" | "sign_up" | "password" => {
             context["screen"] = json!("auth");
             context["auth_kind"] = json!(section);
-            context["allow_signup"] = json!(state.allow_signup);
+            context["allow_signup"] = json!(state.signup_available());
+            context["require_invite"] = json!(!state.allow_signup);
             if path == "/sign_in/passkey" {
                 // A separate browser session (for example, an Android Custom
                 // Tab) must start its own sign-in before it can use a passkey.

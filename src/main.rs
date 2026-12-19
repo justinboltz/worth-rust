@@ -24,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let state = worth::web::AppState::from_env().await?;
-    let bind = std::env::var("BIND_ADDRESS").unwrap_or_else(|_| "127.0.0.1:3001".into());
+    let bind = worth::web::bind_address()?;
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .context("binding Worth server")?;

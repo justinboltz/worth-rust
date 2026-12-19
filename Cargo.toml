@@ -45,3 +45,8 @@ http-body-util = "0.1"
 [profile.release]
 lto = "thin"
 strip = true
+
+# macOS loads proc macros as dynamic libraries during compilation. Keep
+# their symbol tables intact while still stripping the shipped binary.
+[profile.release.build-override]
+strip = "none"

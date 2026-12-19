@@ -165,11 +165,11 @@ after upgrading. Keep the service behind a proxy that enforces HTTPS and
 preserves Host. Use `/up` for liveness and `/ready` to check database access.
 Only use `WORTH_LOCAL_COMPOSE` with the included loopback-only Compose file.
 
-Hosted registration defaults to closed. Provision the owner privately or open
+See [Render and Neon](docs/hosting.md) for the hosting settings and private
+invitations. Hosted registration defaults to closed. Provision the owner privately or open
 `WORTH_ALLOW_SIGNUP=true` temporarily while the service is accessible only to
 you, then close registration and restart. Existing logins continue to work.
 Local development defaults to open registration.
 
-Deployment,
 Play Store release, push notifications, offline operation, bill payment, investment
 analytics, and FX conversion are outside this implementation, as in the source app.

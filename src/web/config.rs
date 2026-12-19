@@ -21,6 +21,26 @@ fn optional(name: &str) -> Result<Option<String>> {
         .transpose()
 }
 
+pub fn bind_address() -> Result<String> {
+    resolve_bind(optional("BIND_ADDRESS")?, optional("PORT")?.as_deref())
+}
+
+fn resolve_bind(address: Option<String>, port: Option<&str>) -> Result<String> {
+    if let Some(address) = address {
+        let _: SocketAddr = address.parse().context("Invalid BIND_ADDRESS")?;
+        return Ok(address);
+    }
+    match port {
+        Some(port) => {
+            let port = port
+                .parse::<std::num::NonZeroU16>()
+                .context("Invalid PORT")?;
+            Ok(format!("0.0.0.0:{port}"))
+        }
+        None => Ok("127.0.0.1:3001".into()),
+    }
+}
+
 struct Settings<'a> {
     bind: &'a str,
     database: &'a str,
@@ -92,6 +112,46 @@ impl Settings<'_> {
 }
 
 impl AppState {
+    /// Private registration runs alongside closed public registration.
+    /// Store only a digest bound to one normalized address and an expiry.
+    pub fn with_invitations(mut self, config: &str) -> Result<Self> {
+        ensure!(
+            !self.allow_signup,
+            "Set WORTH_ALLOW_SIGNUP=false for invitations"
+        );
+        let entries: HashMap<String, i64> = serde_json::from_str(config)
+            .map_err(|_| anyhow::anyhow!("Invalid WORTH_SIGNUP_INVITES"))?;
+        ensure!(
+            !entries.is_empty()
+                && entries.iter().all(|(digest, expiry)| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        && *expiry > 0
+                }),
+            "Invalid WORTH_SIGNUP_INVITES"
+        );
+        self.invitations = Arc::new(entries);
+        Ok(self)
+    }
+
+    pub(crate) fn signup_available(&self) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        self.allow_signup || self.invitations.values().any(|expiry| *expiry > now)
+    }
+
+    pub(super) fn invited(&self, email: &str, code: &str) -> bool {
+        let code = code.trim();
+        if code.len() != 32 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let digest = domain::hash(&format!("{email}\n{code}"));
+        self.invitations
+            .get(&digest)
+            .is_some_and(|expiry| *expiry > chrono::Utc::now().timestamp())
+    }
+
     pub async fn from_env() -> Result<Self> {
         let state = Self::configured()?;
         let migrate = flag(
@@ -178,9 +238,7 @@ impl AppState {
             .try_into()
             .map_err(|_| anyhow::anyhow!("WORTH_ENCRYPTION_KEY must decode to 32 bytes"))?;
         let mut state = Settings {
-            bind: optional("BIND_ADDRESS")?
-                .as_deref()
-                .unwrap_or("127.0.0.1:3001"),
+            bind: &bind_address()?,
             database: optional("DATABASE_URL")?
                 .as_deref()
                 .unwrap_or("postgresql://localhost/worth_rust_development"),
@@ -194,6 +252,9 @@ impl AppState {
             )?,
         }
         .prepare(key)?;
+        if let Some(config) = optional("WORTH_SIGNUP_INVITES")? {
+            state = state.with_invitations(&config)?;
+        }
         if let Some(path) = std::env::var_os("WORTH_PASSWORD_BLOCKLIST") {
             state.password_blocklist = Arc::new(
                 passwords::Blocklist::load(std::path::Path::new(&path))
@@ -207,6 +268,21 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn platform_port_respects_explicit_bind_and_rejects_invalid_ports() -> Result<()> {
+        assert_eq!(resolve_bind(None, None)?, "127.0.0.1:3001");
+        assert_eq!(resolve_bind(None, Some("10000"))?, "0.0.0.0:10000");
+        assert_eq!(
+            resolve_bind(Some("127.0.0.1:7000".into()), Some("10000"))?,
+            "127.0.0.1:7000"
+        );
+        assert!(resolve_bind(Some("".into()), Some("10000")).is_err());
+        for port in ["", "0", "65536", "-1", "x"] {
+            assert!(resolve_bind(None, Some(port)).is_err());
+        }
+        Ok(())
+    }
+
     fn hosted() -> Settings<'static> {
         Settings {
             bind: "0.0.0.0:3001",
@@ -222,6 +298,13 @@ mod tests {
         let key = std::array::from_fn(|n| n as u8);
         let state = hosted().prepare(key)?;
         assert!(state.secure_cookies && !state.allow_signup);
+        for invalid in ["", "{}", "[]", r#"{"bad":1}"#] {
+            assert!(state.clone().with_invitations(invalid).is_err());
+        }
+        let expired = state
+            .clone()
+            .with_invitations(&json!({domain::hash("x"): 1}).to_string())?;
+        assert!(!expired.signup_available());
         assert_eq!(state.pool.size(), 0);
         assert!(hosted().prepare([0; 32]).is_err());
         for settings in [

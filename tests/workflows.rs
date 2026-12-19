@@ -1308,6 +1308,68 @@ async fn session_controls(pool: &PgPool) -> Result<()> {
         StatusCode::NOT_FOUND
     );
     assert_eq!(blocked.post("/sign_up", &[]).await.0, StatusCode::NOT_FOUND);
+    let code = "1234567890abcdef1234567890abcdef";
+    let email = "invitee@example.test";
+    let mut limited = state.clone();
+    limited.allow_signup = false;
+    let invites = serde_json::json!({
+        worth::domain::hash(&format!("{email}\n{code}")): chrono::Utc::now().timestamp() + 600,
+        worth::domain::hash(&format!("expired@example.test\n{code}")): 1
+    });
+    assert!(
+        state
+            .clone()
+            .with_invitations(&invites.to_string())
+            .is_err()
+    );
+    let limited = web::router(limited.with_invitations(&invites.to_string())?);
+    let mut guest = Browser::fresh(&limited);
+    assert!(guest.get("/sign_up").await.contains("Invitation code"));
+    for (address, supplied) in [
+        (email, ""),
+        (email, "bad"),
+        ("other@example.test", code),
+        ("expired@example.test", code),
+        ("Invitee@Example.Test", code),
+    ] {
+        let (status, body, location) = guest
+            .post(
+                "/sign_up",
+                &[
+                    ("email", address),
+                    ("invitation", supplied),
+                    ("password", "correct-horse-battery"),
+                    ("password_confirmation", "correct-horse-battery"),
+                ],
+            )
+            .await;
+        assert!(!body.contains(code));
+        if address == "Invitee@Example.Test" {
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            assert_eq!(location, "/");
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(body.contains("Check the email and invitation code"));
+        }
+    }
+    let mut replay = Browser::fresh(&limited);
+    replay.get("/sign_up").await;
+    assert_eq!(
+        replay
+            .post(
+                "/sign_up",
+                &[
+                    ("email", email),
+                    ("invitation", code),
+                    ("password", "a-different-test-password"),
+                    ("password_confirmation", "a-different-test-password")
+                ]
+            )
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    replay.denied().await;
     for path in ["/up", "/ready"] {
         let response = private
             .clone()

@@ -14,6 +14,9 @@
     <form method="post" action="/{{ auth_kind }}" data-turbo="false">
       {{ m.token() }}
       <label class="field"><span>Email</span><input type="email" autocomplete="username" name="email" value="{{ draft.email or '' }}" required></label>
+      {% if auth_kind=='sign_up' and require_invite %}
+        <label class="field"><span>Invitation code</span><input type="text" name="invitation" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required></label>
+      {% endif %}
       <label class="field"><span>Password</span><input type="password" name="password" required {% if auth_kind=='sign_in' %}autocomplete="current-password"{% else %}autocomplete="new-password" minlength="15"{% endif %}></label>
       {% if auth_kind!='sign_in' %}
         <label class="field"><span>Confirm password</span><input type="password" name="password_confirmation" autocomplete="new-password" required></label>

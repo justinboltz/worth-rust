@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: worth-justinboltz
+    runtime: rust
+    plan: free
+    region: ohio
+    repo: https://github.com/justinboltz/worth-rust
+    branch: main
+    autoDeployTrigger: "off"
+    buildCommand: cargo build --locked --release --bin worth
+    startCommand: ./target/release/worth
+    healthCheckPath: /ready
+    envVars:
+      - key: RUSTUP_TOOLCHAIN
+        value: 1.88.0
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: WORTH_ORIGIN
+        value: https://worth-justinboltz.onrender.com
+      - key: WORTH_ALLOW_SIGNUP
+        value: "false"
+      - key: WORTH_AUTO_MIGRATE
+        value: "false"
+      - key: DATABASE_URL
+        sync: false
+      - key: WORTH_ENCRYPTION_KEY
+        sync: false

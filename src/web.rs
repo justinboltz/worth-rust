@@ -1,4 +1,5 @@
 mod config;
+pub use config::bind_address;
 mod passkeys;
 mod passwords;
 use crate::{
@@ -28,6 +29,7 @@ pub struct AppState {
     pub encryption_key: [u8; 32],
     pub secure_cookies: bool,
     pub allow_signup: bool,
+    invitations: Arc<HashMap<String, i64>>,
     password_blocklist: Arc<passwords::Blocklist>,
     pub(crate) webauthn: Option<Arc<webauthn_rs::prelude::Webauthn>>,
     pub http: reqwest::Client,
@@ -99,6 +101,7 @@ impl AppState {
             encryption_key,
             secure_cookies,
             allow_signup: true,
+            invitations: Arc::default(),
             password_blocklist: Arc::default(),
             webauthn: None,
             http: reqwest::Client::builder()
@@ -429,7 +432,7 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     } else {
         path
     };
-    if !state.allow_signup && path.split('/').nth(1) == Some("sign_up") {
+    if path.split('/').nth(1) == Some("sign_up") && !state.signup_available() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let cookie = req
@@ -736,6 +739,9 @@ async fn authenticate(
         return Ok(passwords::limited());
     }
     let user = if path == "/sign_up" {
+        if !state.allow_signup && !state.invited(&email, fields.s("invitation")) {
+            bail!("Check the email and invitation code or request a new invitation")
+        }
         if !email.contains('@') {
             bail!("Enter a valid email address")
         }

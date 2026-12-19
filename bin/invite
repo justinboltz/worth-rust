@@ -1,0 +1,16 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "digest"
+require "json"
+require "securerandom"
+
+# Pipe a private list of email addresses on stdin. Keep stdout private, too.
+emails = $stdin.each_line.map { |line| line.strip.downcase }.uniq
+abort "Provide one email address per line" if emails.empty? || emails.any? { |email|
+  email.bytesize > 254 || !email.match?(/\A[^\s@]+@[^\s@]+\z/)
+}
+expires = Time.now.to_i + 72 * 3600
+codes = emails.to_h { |email| [email, SecureRandom.hex(16)] }
+invites = codes.to_h { |email, code| [Digest::SHA256.hexdigest("#{email}\n#{code}"), expires] }
+puts JSON.generate(codes: codes, WORTH_SIGNUP_INVITES: invites)
