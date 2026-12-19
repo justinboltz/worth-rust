@@ -967,6 +967,7 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     session_controls(&pool).await?;
     passkey_workflow(&pool).await?;
     security_activity(&pool).await?;
+    legacy_sign_in(&pool).await?;
     private_previews(&pool).await?;
     // This test only ever destroys the randomly named database it created above.
     drop(a);
@@ -1383,6 +1384,65 @@ async fn session_controls(pool: &PgPool) -> Result<()> {
         StatusCode::TOO_MANY_REQUESTS
     );
     fresh.denied().await;
+    Ok(())
+}
+
+async fn legacy_sign_in(pool: &PgPool) -> Result<()> {
+    let app = web::router(AppState::new(pool.clone(), [42; 32], false)?);
+    let email = "legacy@fixture.test";
+    let password = "cafe\u{301} on the bridge";
+    let original = bcrypt::hash(password, 4)?;
+    sqlx::query("INSERT INTO users(email,password_digest,session_token) VALUES($1,$2,$3)")
+        .bind(email)
+        .bind(&original)
+        .bind(web::random_token())
+        .execute(pool)
+        .await?;
+    let mut browser = Browser::fresh(&app);
+    browser.get("/sign_in").await;
+    let login = [("email", email), ("password", password)];
+    let composed = [("email", email), ("password", "café on the bridge")];
+    let stored = || {
+        sqlx::query_scalar::<_, String>("SELECT password_digest FROM users WHERE email=$1")
+            .bind(email)
+            .fetch_one(pool)
+    };
+    assert_eq!(
+        browser.post("/sign_in", &composed).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(stored().await?, original);
+    assert_eq!(browser.save("/sign_in", &login).await, "/");
+    assert!(stored().await?.starts_with("$argon2id$"));
+    let mut second = Browser::fresh(&app);
+    second.get("/sign_in").await;
+    assert_eq!(
+        second.post("/sign_in", &composed).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(second.save("/sign_in", &login).await, "/");
+    second.get("/password/edit").await;
+    second
+        .save(
+            "/password",
+            &[
+                ("current_password", password),
+                ("password", "cafe\u{301} on a river bank"),
+                ("password_confirmation", "café on a river bank"),
+            ],
+        )
+        .await;
+    let mut third = Browser::fresh(&app);
+    third.get("/sign_in").await;
+    assert_eq!(
+        third
+            .save(
+                "/sign_in",
+                &[("email", email), ("password", "café on a river bank")]
+            )
+            .await,
+        "/"
+    );
     Ok(())
 }
 

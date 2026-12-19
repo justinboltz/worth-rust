@@ -21,6 +21,27 @@ Worth implements **password followed by WebAuthn**. A user-verified passkey can 
 - Credential changes invalidate earlier account sessions and pending sign-ins. Removing a key signs out the current browser too. The final credential cannot be removed. Password changes preserve credentials. Multiple authorized credentials provide the current backup mechanism.
 - By default migrations run at startup after configuration validation. For a restricted runtime see the separate owner setup in the README. Migration 0006 records the relying-party domain after successful WebAuthn verification and 0007 adds optional labels and the identifier of the key used for sign-in. Previously enrolled keys get their domain on the next successful assertion. Migration 0003 caps existing session lifetimes and adds authentication tables. Migration 0004 adds expiry to new previews and 0005 records security activity. Plan and test the migration on a disposable copy before deployment. Avoid mixed versions that could still grant password-only sessions. Changes here have only run on disposable PostgreSQL.
 
+## Password handling
+
+New and changed passwords are [normalized to Unicode NFC](https://pages.nist.gov/800-63-4/sp800-63b/authenticators/)
+before length checks and hashing. An accented character typed in two canonically
+equivalent ways works across devices. Worth preserves spaces and case for sign-in.
+Migration 0008 leaves existing credentials and Rails imports byte-exact. After a
+successful password-only sign-in Worth upgrades legacy bcrypt storage to Argon2id
+without changing the password. Only changing the password turns on normalization
+for these accounts. If passkeys are already enabled, change the password after
+signing in with both factors to upgrade a legacy hash. No password is stored
+between sign-in steps.
+
+Optionally set `WORTH_PASSWORD_BLOCKLIST` to a trusted UTF-8 file of common
+passwords, one per line, up to 8 MiB. Mount it read-only outside the web root.
+Use public common-password examples, never user credentials. Worth compares
+whole normalized values without surrounding whitespace or case distinctions
+when creating or changing passwords. It does not send password information
+to a lookup service. An unreadable, oversized or empty configured file prevents
+startup. Update the list from a trusted source and restart to reload. Existing
+sign-in continues to work when the list changes.
+
 ## Personal account operations
 
 - **Sign out everywhere** under Account security ends this account’s signed-in sessions and cancels pending sign-ins. It does not change credentials or sign out another account. Fully authorized requests already in progress may still finish.
@@ -33,7 +54,7 @@ Worth implements **password followed by WebAuthn**. A user-verified passkey can 
 
 | Risk and benchmark | Local evidence | Residual work |
 | --- | --- | --- |
-| High · ASVS V6, NIST §§3–4, authentication | Passwords created or changed now require 15–256 Unicode characters. RustCrypto Argon2id uses 19 MiB, two iterations and one lane, with a random salt. Legacy bcrypt still verifies up to 72 bytes. Hash work is limited to two concurrent jobs. The database counts attempts by normalized account and by session, with 10 and 20 attempts respectively per ten-minute window. | The small local common-password list is incomplete. Add a maintained breached-password blocklist, normalization and migration for remaining legacy hashes. Account throttling can delay legitimate users. Fresh sessions and varying account names need upstream controls. Password-only accounts remain possible. See the [OWASP password storage recommendations](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html). |
+| High · ASVS V6, NIST §§3–4, authentication | Passwords created or changed now require 15–256 Unicode characters. RustCrypto Argon2id uses 19 MiB, two iterations and one lane, with a random salt. Legacy bcrypt still verifies up to 72 bytes. Hash work is limited to two concurrent jobs. The database counts attempts by normalized account and by session, with 10 and 20 attempts respectively per ten-minute window. | The built-in common-password list is small. Supply and update the local blocklist below. Older credentials on accounts with passkeys require a password change to upgrade. Account throttling can delay legitimate users. Fresh sessions and varying account names need upstream controls. Password-only accounts remain possible. See the [OWASP password storage recommendations](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html). |
 | High · ASVS V7, NIST §§2.2 and 5, sessions | Random server-side sessions, hashed cookie lookup, rotation on sign-in, credential changes and sign-out, one hour idle and 24 hours maximum. Cookies are HttpOnly, SameSite=Lax, Secure when configured. CSRF tokens are compared in constant time and supplied origins must match. Account pages and exports use no-store. Turbo snapshots are disabled. | Verify cookie flags and proxy behavior end to end, browser history after logout, and multi-tab race behavior. Review reauthentication for bulk exports. |
 | High · ASVS V8, authorization | Reads and writes use the signed-in user. Shared system categories are readable. Asset valuations are joined to owned assets. Tests exercise a second user's access to records, previews, commits, exports, account preferences, assets, recurring items and bank jobs. Shared institution metadata comes from [Plaid's authenticated accounts response](https://plaid.com/docs/api/accounts/). | Expand the negative test matrix to every route, including concurrency and provider-side account changes. Use the [restricted runtime grants](../ops/runtime.sql) and separate migration owner described in the README. The web process can still access data across users. Verify deployed grants. |
 | High · ASVS V5 and V14, private files | Multipart requests are limited to 26 MiB, XLSX files to 25 MiB and UTF-8 CSV to 5 MiB. ZIP entries, expanded sizes, XML nodes, decoded strings, cells, rows, columns and form depth are bounded. One workbook parses at a time per process. Formulas use saved values. CSV text resembling formulas is prefixed while signed amounts stay numeric. | Test memory and latency on the deployment size. CSV exports are sensitive local files. Verify retention and access to downloads. |

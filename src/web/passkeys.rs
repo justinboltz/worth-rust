@@ -128,7 +128,7 @@ async fn ceremony(
     if !passwords::allowed(state, session, user.s("email")).await? {
         return Ok(passwords::limited());
     }
-    if !passwords::verify(p.s("current_password"), user.s("password_digest")).await? {
+    if !passwords::verify(p.s("current_password"), user).await? {
         return Ok(problem(
             StatusCode::FORBIDDEN,
             "Enter your current password.",

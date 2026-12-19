@@ -177,7 +177,7 @@ impl AppState {
         let key: [u8; 32] = key
             .try_into()
             .map_err(|_| anyhow::anyhow!("WORTH_ENCRYPTION_KEY must decode to 32 bytes"))?;
-        let state = Settings {
+        let mut state = Settings {
             bind: optional("BIND_ADDRESS")?
                 .as_deref()
                 .unwrap_or("127.0.0.1:3001"),
@@ -194,6 +194,12 @@ impl AppState {
             )?,
         }
         .prepare(key)?;
+        if let Some(path) = std::env::var_os("WORTH_PASSWORD_BLOCKLIST") {
+            state.password_blocklist = Arc::new(
+                passwords::Blocklist::load(std::path::Path::new(&path))
+                    .context("Failed to load WORTH_PASSWORD_BLOCKLIST")?,
+            );
+        }
         Ok(state)
     }
 }

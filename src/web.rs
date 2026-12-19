@@ -28,6 +28,7 @@ pub struct AppState {
     pub encryption_key: [u8; 32],
     pub secure_cookies: bool,
     pub allow_signup: bool,
+    password_blocklist: Arc<passwords::Blocklist>,
     pub(crate) webauthn: Option<Arc<webauthn_rs::prelude::Webauthn>>,
     pub http: reqwest::Client,
     pub asset_root: std::path::PathBuf,
@@ -98,6 +99,7 @@ impl AppState {
             encryption_key,
             secure_cookies,
             allow_signup: true,
+            password_blocklist: Arc::default(),
             webauthn: None,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -729,7 +731,7 @@ async fn authenticate(
     if email.len() > 254 {
         bail!("Enter a valid email address")
     }
-    let password = fields.s("password").to_string();
+    let password = fields.s("password");
     if !passwords::allowed(state, session, &email).await? {
         return Ok(passwords::limited());
     }
@@ -737,9 +739,14 @@ async fn authenticate(
         if !email.contains('@') {
             bail!("Enter a valid email address")
         }
-        let digest = passwords::digest(password, fields.s("password_confirmation")).await?;
+        let digest = passwords::digest(
+            password,
+            fields.s("password_confirmation"),
+            &state.password_blocklist,
+        )
+        .await?;
         let mut tx = state.pool.begin().await?;
-        let user=sqlx::query_scalar::<_,Value>("INSERT INTO users(email,password_digest,session_token) VALUES($1,$2,$3) RETURNING to_jsonb(users)").bind(email).bind(digest).bind(random_token()).fetch_one(&mut *tx).await?;
+        let user=sqlx::query_scalar::<_,Value>("INSERT INTO users(email,password_digest,session_token,password_nfc) VALUES($1,$2,$3,true) RETURNING to_jsonb(users)").bind(email).bind(digest).bind(random_token()).fetch_one(&mut *tx).await?;
         rotate(
             tx,
             session,
@@ -755,11 +762,9 @@ async fn authenticate(
                 .bind(&email)
                 .fetch_optional(&state.pool)
                 .await?;
-        let digest = user
-            .as_ref()
-            .map(|u| u.s("password_digest"))
-            .unwrap_or_default();
-        if !passwords::verify(&password, digest).await? || user.is_none() {
+        if !passwords::verify(password, user.as_ref().unwrap_or(&Value::Null)).await?
+            || user.is_none()
+        {
             bail!("Email or password is incorrect")
         }
         user.unwrap()
@@ -767,8 +772,28 @@ async fn authenticate(
     if passkeys::begin_login(state, session, &user).await? {
         return Ok(Redirect::to("/sign_in/passkey").into_response());
     }
+    // Rehash only a completed password-only sign-in. Preserve the exact
+    // verified bytes. Never overwrite a concurrent password or factor change.
+    let upgrade = if user.s("password_digest").starts_with("$2") {
+        Some(passwords::hash(password.to_owned()).await?)
+    } else {
+        None
+    };
+    let mut tx = state.pool.begin().await?;
+    if let Some(replacement) = upgrade {
+        sqlx::query(
+            "UPDATE users SET password_digest=$1, updated_at=now()
+             WHERE id=$2 AND session_token=$3 AND password_digest=$4 RETURNING id",
+        )
+        .bind(replacement)
+        .bind(user.id("id"))
+        .bind(user.s("session_token"))
+        .bind(user.s("password_digest"))
+        .fetch_one(&mut *tx)
+        .await?;
+    }
     rotate(
-        state.pool.begin().await?,
+        tx,
         session,
         Some(user),
         Verification::None,
@@ -787,16 +812,17 @@ pub async fn change_password(
     if !passwords::allowed(state, session, user.s("email")).await? {
         return Ok(passwords::limited());
     }
-    if !passwords::verify(fields.s("current_password"), user.s("password_digest")).await? {
+    if !passwords::verify(fields.s("current_password"), user).await? {
         bail!("Current password is incorrect")
     }
     let digest = passwords::digest(
-        fields.s("password").to_string(),
+        fields.s("password"),
         fields.s("password_confirmation"),
+        &state.password_blocklist,
     )
     .await?;
     let mut tx = state.pool.begin().await?;
-    let user:Value=sqlx::query_scalar("UPDATE users SET password_digest=$1,session_token=$2,updated_at=now() WHERE id=$3 AND session_token=$4 RETURNING to_jsonb(users)").bind(digest).bind(random_token()).bind(user.id("id")).bind(user.s("session_token")).fetch_one(&mut *tx).await?;
+    let user:Value=sqlx::query_scalar("UPDATE users SET password_digest=$1,session_token=$2,password_nfc=true,updated_at=now() WHERE id=$3 AND session_token=$4 RETURNING to_jsonb(users)").bind(digest).bind(random_token()).bind(user.id("id")).bind(user.s("session_token")).fetch_one(&mut *tx).await?;
     rotate(
         tx,
         session,
