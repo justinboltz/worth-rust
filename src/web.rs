@@ -364,19 +364,38 @@ pub fn random_token() -> String {
         uuid::Uuid::new_v4().simple()
     )
 }
+// Commit the credential change, security history and new session together.
+// Do not issue a new cookie until all three have succeeded.
 async fn rotate(
-    state: &AppState,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     session: &mut Session,
     user: Option<Value>,
     verified: bool,
+    event: Option<&'static str>,
 ) -> Result<()> {
     let token = random_token();
     let csrf = random_token();
-    let mut tx = state.pool.begin().await?;
-    sqlx::query("DELETE FROM web_sessions WHERE token_hash=$1 RETURNING token_hash")
-        .bind(domain::hash(&session.token))
-        .fetch_one(&mut *tx)
-        .await?;
+    if let Some(kind) = event {
+        let actor = user
+            .as_ref()
+            .or(session.user.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("Sign in again."))?;
+        sqlx::query("INSERT INTO security_events(user_id,kind) VALUES($1,$2)")
+            .bind(actor.id("id"))
+            .bind(kind)
+            .execute(&mut *tx)
+            .await?;
+        if kind != "signed_out_everywhere" {
+            passwords::clear(&mut tx, actor.s("email")).await?;
+        }
+    }
+    sqlx::query(
+        "DELETE FROM web_sessions WHERE token_hash=$1 AND expires_at>now()
+                AND last_seen_at>now()-interval '1 hour' RETURNING token_hash",
+    )
+    .bind(domain::hash(&session.token))
+    .fetch_one(&mut *tx)
+    .await?;
     sqlx::query("INSERT INTO web_sessions(token_hash,csrf_token,user_id,user_session_token,verified_at) VALUES($1,$2,$3,$4,CASE WHEN $5 THEN now() END)").bind(domain::hash(&token)).bind(&csrf).bind(user.as_ref().map(|u|u.id("id"))).bind(user.as_ref().map(|u|u.s("session_token"))).bind(verified).execute(&mut *tx).await?;
     tx.commit().await?;
     session.token = token;
@@ -449,6 +468,9 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     if session.user.is_none() && path == "/imports" && !is_get {
         return Redirect::to("/sign_in").into_response();
     }
+    if path == "/sessions/revoke" && method != axum::http::Method::POST {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     let input = match input(req).await {
         Ok(v) => v,
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid request or upload").into_response(),
@@ -501,6 +523,9 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
                     .into_response());
             }
             return Ok(Redirect::to("/sign_in").into_response());
+        }
+        if path == "/sessions/revoke" {
+            return sign_out_everywhere(&state, &mut session).await;
         }
         if is_get {
             crate::views::page(&state, &session, &path, &input.params, None).await
@@ -628,6 +653,37 @@ pub fn redirect(path: &str, note: &str) -> Response {
         .finish();
     Redirect::to(&format!("{path}{separator}{query}")).into_response()
 }
+async fn sign_out_everywhere(state: &AppState, session: &mut Session) -> Result<Response> {
+    let user = session
+        .user
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Sign in again."))?;
+    let id = user.id("id");
+    let mut tx = state.pool.begin().await?;
+    // Rotate the account version as well as removing sessions. This invalidates
+    // passkey ceremonies and logins already in flight on another device.
+    sqlx::query(
+        "UPDATE users SET session_token=$1,updated_at=now()
+        WHERE id=$2 AND session_token=$3 RETURNING id",
+    )
+    .bind(random_token())
+    .bind(id)
+    .bind(user.s("session_token"))
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM passkey_challenges WHERE user_id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM web_sessions WHERE user_id=$1 AND token_hash<>$2")
+        .bind(id)
+        .bind(domain::hash(&session.token))
+        .execute(&mut *tx)
+        .await?;
+    rotate(tx, session, None, false, Some("signed_out_everywhere")).await?;
+    Ok(redirect("/sign_in", "Signed out of Worth on all devices."))
+}
+
 async fn authenticate(
     state: &AppState,
     session: &mut Session,
@@ -635,7 +691,7 @@ async fn authenticate(
     p: &Value,
 ) -> Result<Response> {
     if path == "/sign_out" {
-        rotate(state, session, None, false).await?;
+        rotate(state.pool.begin().await?, session, None, false, None).await?;
         return Ok(Redirect::to("/sign_in").into_response());
     }
     let fields = if p["user"].is_object() { &p["user"] } else { p };
@@ -652,7 +708,10 @@ async fn authenticate(
             bail!("Enter a valid email address")
         }
         let digest = passwords::digest(password, fields.s("password_confirmation")).await?;
-        sqlx::query_scalar::<_,Value>("INSERT INTO users(email,password_digest,session_token) VALUES($1,$2,$3) RETURNING to_jsonb(users)").bind(email).bind(digest).bind(random_token()).fetch_one(&state.pool).await?
+        let mut tx = state.pool.begin().await?;
+        let user=sqlx::query_scalar::<_,Value>("INSERT INTO users(email,password_digest,session_token) VALUES($1,$2,$3) RETURNING to_jsonb(users)").bind(email).bind(digest).bind(random_token()).fetch_one(&mut *tx).await?;
+        rotate(tx, session, Some(user), false, Some("account_created")).await?;
+        return Ok(Redirect::to("/").into_response());
     } else {
         let user: Option<Value> =
             sqlx::query_scalar("SELECT to_jsonb(u) FROM users u WHERE lower(email)=$1")
@@ -671,8 +730,14 @@ async fn authenticate(
     if passkeys::begin_login(state, session, &user).await? {
         return Ok(Redirect::to("/sign_in/passkey").into_response());
     }
-    passwords::clear(state, user.s("email")).await?;
-    rotate(state, session, Some(user), false).await?;
+    rotate(
+        state.pool.begin().await?,
+        session,
+        Some(user),
+        false,
+        Some("signed_in"),
+    )
+    .await?;
     Ok(Redirect::to("/").into_response())
 }
 pub async fn change_password(
@@ -693,9 +758,9 @@ pub async fn change_password(
         fields.s("password_confirmation"),
     )
     .await?;
-    let user:Value=sqlx::query_scalar("UPDATE users SET password_digest=$1,session_token=$2,updated_at=now() WHERE id=$3 AND session_token=$4 RETURNING to_jsonb(users)").bind(digest).bind(random_token()).bind(user.id("id")).bind(user.s("session_token")).fetch_one(&state.pool).await?;
-    passwords::clear(state, user.s("email")).await?;
-    rotate(state, session, Some(user), false).await?;
+    let mut tx = state.pool.begin().await?;
+    let user:Value=sqlx::query_scalar("UPDATE users SET password_digest=$1,session_token=$2,updated_at=now() WHERE id=$3 AND session_token=$4 RETURNING to_jsonb(users)").bind(digest).bind(random_token()).bind(user.id("id")).bind(user.s("session_token")).fetch_one(&mut *tx).await?;
+    rotate(tx, session, Some(user), false, Some("password_changed")).await?;
     Ok(redirect(
         "/",
         "Password changed; other sessions have been signed out.",

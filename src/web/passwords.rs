@@ -96,13 +96,13 @@ pub(super) fn limited() -> Response {
         .into_response()
 }
 
-pub(super) async fn clear(state: &AppState, email: &str) -> Result<()> {
+pub(super) async fn clear(conn: &mut sqlx::PgConnection, email: &str) -> Result<()> {
     sqlx::query("DELETE FROM auth_attempts WHERE bucket=$1")
         .bind(domain::hash(&format!(
             "account:{}",
             email.trim().to_lowercase()
         )))
-        .execute(&state.pool)
+        .execute(conn)
         .await?;
     Ok(())
 }

@@ -64,7 +64,7 @@ pub(super) async fn begin_login(
         .as_ref()
         .context("Passkey sign-in is unavailable. Contact the Worth operator.")?;
     let (options, secret) = auth.start_passkey_authentication(&credentials)?;
-    rotate(state, session, None, false).await?;
+    rotate(state.pool.begin().await?, session, None, false, None).await?;
     remember(state, session, user, "login", json!(secret), json!(options)).await?;
     Ok(true)
 }
@@ -142,17 +142,15 @@ async fn ceremony(
             ));
         }
         let mut tx = state.pool.begin().await?;
-        let updated = invalidate(&mut tx, user).await?;
+        invalidate(&mut tx, user).await?;
         let result = sqlx::query("DELETE FROM passkeys WHERE user_id=$1 AND id=$2")
             .bind(id)
             .bind(p.id("id"))
             .execute(&mut *tx)
             .await?;
         ensure!(result.rows_affected() == 1, "Missing credential");
-        tx.commit().await?;
         // End this session too. The remaining key must verify before further use.
-        rotate(state, session, None, false).await?;
-        passwords::clear(state, updated.s("email")).await?;
+        rotate(tx, session, None, false, Some("passkey_removed")).await?;
         return Ok(axum::Json(json!({"redirect":"/sign_in"})).into_response());
     }
     let handle: String = sqlx::query_scalar(
@@ -238,9 +236,12 @@ async fn finish(
             .bind(json!(key)).bind(id).bind(result.cred_id().as_ref()).execute(&mut *tx).await?;
         "/"
     };
-    tx.commit().await?;
-    passwords::clear(state, user.s("email")).await?;
-    rotate(state, session, Some(user), true).await?;
+    let event = if purpose == "register" {
+        "passkey_added"
+    } else {
+        "passkey_sign_in"
+    };
+    rotate(tx, session, Some(user), true, Some(event)).await?;
     Ok(axum::Json(json!({"redirect":next})).into_response())
 }
 

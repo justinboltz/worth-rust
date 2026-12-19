@@ -930,6 +930,7 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     assert_eq!(location, "/sign_in");
     session_controls(&pool).await?;
     passkey_workflow(&pool).await?;
+    security_activity(&pool).await?;
     // This test only ever destroys the randomly named database it created above.
     drop(a);
     drop(b);
@@ -1308,5 +1309,76 @@ async fn session_controls(pool: &PgPool) -> Result<()> {
         StatusCode::TOO_MANY_REQUESTS
     );
     fresh.denied().await;
+    Ok(())
+}
+
+async fn security_activity(pool: &PgPool) -> Result<()> {
+    let app = web::router(AppState::new(pool.clone(), [42; 32], false)?);
+    let mut owner = Browser::fresh(&app);
+    let mut other = Browser::fresh(&app);
+    let mut second = Browser::fresh(&app);
+    let email = "sessions@example.test";
+    owner.signup(email).await;
+    other.signup("independent@example.test").await;
+    let login = [("email", email), ("password", "correct-horse-battery")];
+    second.get("/sign_in").await;
+    second.save("/sign_in", &login).await;
+    let page = owner.get("/password/edit").await;
+    assert!(page.contains("2 active sessions"));
+    assert!(page.contains("Signed in with password"));
+    assert!(!page.contains("Passkey added"));
+    assert!(!page.contains(owner.cookie.split_once('=').unwrap().1));
+    let other_page = other.get("/password/edit").await;
+    assert!(other_page.contains("1 active session"));
+    assert!(!other_page.contains("Signed in with password"));
+    assert_eq!(
+        owner
+            .request("GET", "/sessions/revoke", String::new(), "")
+            .await
+            .0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        owner
+            .request("POST", "/sessions/revoke", String::new(), "")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    second.get("/").await;
+    assert!(
+        owner
+            .save("/sessions/revoke", &[])
+            .await
+            .starts_with("/sign_in")
+    );
+    second.denied().await;
+    owner.denied().await;
+    other.get("/").await;
+    owner.get("/sign_in").await;
+    owner.save("/sign_in", &login).await;
+    let page = owner.get("/password/edit").await;
+    assert!(page.contains("Signed out everywhere"));
+    assert!(page.contains("1 active session"));
+    let history:Vec<String>=sqlx::query_scalar("SELECT kind FROM security_events WHERE user_id=(SELECT id FROM users WHERE email=$1) ORDER BY id")
+        .bind(email).fetch_all(pool).await?;
+    assert_eq!(
+        history,
+        [
+            "account_created",
+            "signed_in",
+            "signed_out_everywhere",
+            "signed_in"
+        ]
+    );
+    sqlx::query("UPDATE security_events SET occurred_at=now()-interval '91 days' WHERE kind='signed_out_everywhere'")
+        .execute(pool).await?;
+    db::cleanup_expired(pool).await?;
+    assert!(
+        !owner
+            .get("/password/edit")
+            .await
+            .contains("Signed out everywhere")
+    );
     Ok(())
 }

@@ -1,0 +1,77 @@
+<div class="page-heading">
+  <div>
+    <h1>Account security</h1>
+    <p class="muted">Manage how you sign in and review access to your account.</p>
+  </div>
+</div>
+<div class="security-grid">
+  <div>
+    <section class="card" data-passkey-panel>
+      <div class="section-heading">
+        <h2>Two-step sign-in</h2>
+        <span class="security-state{% if passkeys %} enabled{% endif %}">{% if passkeys %}On{% else %}Off{% endif %}</span>
+      </div>
+      {% if passkeys %}
+        <p>Each sign-in requires your password and a passkey.</p>
+        {% if passkeys|length == 1 %}
+          <p class="backup-note"><strong>Add a backup passkey.</strong> Choose another device or security key. If you lose your only passkey, you will lose access to Worth.</p>
+        {% endif %}
+      {% elif passkeys_enabled %}
+        <p>After your password, verify with a fingerprint, face scan, device PIN or security key. Your biometric data stays on your device.</p>
+        <p class="backup-note"><strong>Plan for a lost device.</strong> Add a second passkey on an independent device after setup. Losing all your passkeys will lock you out.</p>
+      {% endif %}
+      {% if passkeys_enabled %}
+        {% if passkeys %}<p class="small muted">To make changes, sign in with a passkey within the last five minutes. Removing a passkey signs you out everywhere.</p>{% endif %}
+        <label class="field"><span>Current password for passkey changes</span><input type="password" autocomplete="current-password" data-passkey-password></label>
+        <button type="button" class="button-primary" data-passkey="register">{% if passkeys %}Add another passkey{% else %}Enable with a passkey{% endif %}</button>
+        <p role="status" aria-live="polite"></p>
+        <noscript>Enable JavaScript to manage your passkeys.</noscript>
+      {% else %}
+        <p>Passkey setup is unavailable. Worth needs its sign-in address configured.</p>
+      {% endif %}
+      {% for key in passkeys %}
+        <div class="key-entry">
+          <div><strong>Passkey {{ loop.index }}</strong>
+            <p class="small muted">Added {{ key.added }} · Last used {{ key.used or 'never' }}</p>
+          </div>
+          {% if passkeys_enabled and passkeys|length>1 %}
+            <button type="button" data-passkey="remove" data-id="{{ key.id }}" class="button-secondary danger">Remove passkey {{ loop.index }}</button>
+          {% endif %}
+        </div>
+      {% endfor %}
+    </section>
+    <section class="card">
+      <h2>Change password</h2>
+      <p>Changing your password signs out your other sessions.</p>
+      <form method="post" action="/password" data-turbo="false">
+        {{ m.token() }}
+        <label class="field"><span>Current password</span><input type="password" name="current_password" autocomplete="current-password" required></label>
+        <label class="field"><span>New password</span><input type="password" name="password" autocomplete="new-password" minlength="15" aria-describedby="password-length" required></label>
+        <p class="small muted" id="password-length">Use 15 to 256 characters.</p>
+        <label class="field"><span>Confirm password</span><input type="password" name="password_confirmation" autocomplete="new-password" required></label>
+        <button class="button-primary">Change password</button>
+      </form>
+    </section>
+  </div>
+  <div>
+    <section class="card">
+      <h2>Signed-in sessions</h2>
+      <p><strong>{{ session_count }} active session{% if session_count != 1 %}s{% endif %}</strong>, including this one.</p>
+      <p class="muted">Lost a device or left Worth open? End all sessions and cancel pending sign-ins.</p>
+      <form method="post" action="/sessions/revoke" data-turbo="false" data-confirm="Sign out of Worth on every device, including this one?">
+        {{ m.token() }}
+        <button class="button-secondary">Sign out everywhere</button>
+      </form>
+    </section>
+    <section class="card">
+      <h2>Recent activity</h2>
+      {% set labels = {'account_created':'Account created', 'signed_in':'Signed in with password', 'passkey_sign_in':'Signed in with passkey', 'passkey_added':'Passkey added', 'passkey_removed':'Passkey removed', 'password_changed':'Password changed', 'signed_out_everywhere':'Signed out everywhere'} %}
+      <p class="small muted">Up to 10 events from the last 90 days.</p>
+      <ul class="security-history">
+        {% for event in security_events %}
+          <li><span>{{ labels[event.kind] }}</span><time datetime="{{ event.when|replace(' ','T') }}Z" data-security-time>{{ event.when }} UTC</time></li>
+        {% else %}<li>New sign-ins and security changes will appear here.</li>{% endfor %}
+      </ul>
+    </section>
+  </div>
+</div>

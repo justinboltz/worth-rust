@@ -165,6 +165,7 @@ async fn seed_category(conn: &mut PgConnection, name: &str, parent: Option<i64>)
 pub async fn cleanup_expired(pool: &PgPool) -> Result<()> {
     for query in [
         "DELETE FROM passkey_challenges WHERE expires_at<=now()",
+        "DELETE FROM security_events WHERE occurred_at<=now()-interval '90 days'",
         "DELETE FROM auth_attempts WHERE reset_at<=now()",
         "DELETE FROM web_sessions WHERE expires_at<=now() OR last_seen_at<=now()-interval '1 hour'",
         "DELETE FROM import_batches WHERE imported_at IS NULL AND preview_expires_at<=now()",

@@ -107,6 +107,22 @@ pub async fn page(
                 }
                 context["auth_kind"] = json!("passkey");
             } else if section == "password" && user != 0 {
+                context["screen"] = json!("security");
+                // Only expose aggregate session information, never tokens or request metadata.
+                let sessions: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM web_sessions s
+                    JOIN users u ON u.id=s.user_id AND u.session_token=s.user_session_token
+                    WHERE u.id=$1 AND expires_at>now() AND last_seen_at>now()-interval '1 hour'",
+                )
+                .bind(user)
+                .fetch_one(&mut *conn)
+                .await?;
+                let events:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('kind',kind,
+                    'when',to_char(occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI')) FROM security_events
+                    WHERE user_id=$1 AND occurred_at>now()-interval '90 days' ORDER BY id DESC LIMIT 10")
+                    .bind(user).fetch_all(&mut *conn).await?;
+                context["session_count"] = json!(sessions);
+                context["security_events"] = json!(events);
                 context["passkeys_enabled"] = json!(state.webauthn.is_some());
                 let keys: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'added',created_at::date,'used',last_used_at::date)
                     FROM passkeys WHERE user_id=$1 ORDER BY id")
