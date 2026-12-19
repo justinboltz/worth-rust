@@ -400,13 +400,13 @@ fn tiller_distinguishes_a_cached_empty_string_from_a_missing_formula_result() {
         let mut output = ZipWriter::new(Cursor::new(Vec::new()));
         for index in 0..source.len() {
             let mut file = source.by_index(index).unwrap();
-            if file.name() == "xl/worksheets/sheet1.xml" {
+            if file.name().unwrap() == "xl/worksheets/sheet1.xml" {
                 let mut xml = String::new();
                 file.read_to_string(&mut xml).unwrap();
                 let original = r#"<c r="E2"><v>0</v></c>"#;
                 assert!(xml.contains(original));
                 output
-                    .start_file(file.name(), SimpleFileOptions::default())
+                    .start_file(file.name().unwrap(), SimpleFileOptions::default())
                     .unwrap();
                 output
                     .write_all(xml.replace(original, cell).as_bytes())
