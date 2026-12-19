@@ -29,25 +29,46 @@ on PATH. Run these commands from the repository root.
 | `bin/ios check` | Validate property lists, parse the simulator source, type-check the shared app against macOS and run the endpoint, export and history tests. The iOS parse may warn about a macOS sysroot when only command-line tools are installed. |
 | `bin/ios webkit` | Run the checks and the [WebKit suite](Tests/WebKitChecks.swift) on macOS with a fresh disposable ledger. This exercises real WebKit navigation, dialogs, downloads and form submissions without opening the iOS Simulator. |
 | `bin/ios test` | Create a new temporary iPhone simulator, build the app under a QA identifier, run the same WebKit suite on iOS and run [native UI tests](WorthUITests/WorthUITests.swift). The UI test targets an English-language simulator. |
+| `bin/ios test-ipad` | Run the same WebKit and native UI tests on a temporary iPad simulator. |
 
-The two integration commands start their own private Unix-socket PostgreSQL
+The integration commands start their own private Unix-socket PostgreSQL
 cluster and loopback server, using a new random encryption key and synthetic
-accounts. Neither command requires the normal development server. On exit,
+accounts. They run independently of the normal development server. On exit,
 the runner stops the server and cluster and deletes only the simulator it created.
 Build products and Xcode results are under ignored `tmp/ios-build`. Test users
 and screenshots can appear in the local test report. Use synthetic data only.
 
 The WebKit suite checks login and error recovery, session boundaries, native
 browser routing, CSV contents, split precision and correction, Excel and CSV
-multipart uploads, repeat import, bulk selection and twelve signed-in screens
+multipart uploads, repeat import, preview layout, mapped CSV categories and
+signed amounts in the export, bulk selection and twelve signed-in screens
 at 320, 390 and 844 points. It supplies files to the HTML form programmatically.
 The simulator UI suite covers account creation, native toolbar navigation,
 rotation during amount entry, the saved amount in the ledger, opening and
 cancelling the export picker and cold launch. It attaches screenshots of the
 synthetic overview and ledger to the Xcode test result.
-Use the Files picker manually for the two sample files in `tests/fixtures`,
-verify the saved CSV in Files and check
-the privacy cover in the app switcher before a device release.
+
+### Interactive checks before release
+
+Use a separate test device and synthetic ledger. Run these checks outside
+the automated suite so you can interact with system prompts.
+
+1. In Worth, choose Import data and use Files to select `tests/fixtures/tiller.xlsx`.
+   Check four transactions and three daily balances. Repeat the upload and
+   check that no transactions or balances are added.
+2. Pick `mint.csv` and map Groceries and Salary to Worth categories. Confirm
+   the two categories in the ledger. Export all six rows, save locally and
+   reopen the file in Quick Look. Filter from November 1, 2026 and repeat
+   under another filename. Expect only Market (25.5000) and Payroll (-2500.0000).
+3. With the ledger visible, open the app switcher. Check that the Worth card
+   conceals the ledger. Browser previews are controlled by the browser.
+4. On a fresh Face ID simulator, use Device Hub’s Face ID controls to simulate
+   enrollment. Use the compass to open Worth in Safari. Confirm enrollment
+   rejects an incorrect password, then register a passkey with the correct
+   password and a simulated match. Sign out and back in. Simulate a mismatch,
+   cancel, verify the challenge stays visible and retry with a match. Verify
+   the native app has no access through the browser session. Repeat with a
+   physical device and the intended HTTPS host before release.
 
 ## Hosting and security
 
@@ -64,6 +85,9 @@ the privacy cover in the app switcher before a device release.
   default browser for passkeys. With passkey enforcement, continue in that
   browser. This build does not include an associated-domain entitlement,
   a native biometric unlock or any MFA bypass. Bank linking also uses the browser.
+- On iOS, Worth clears known WebKit picker copies in its private temporary
+  directory on launch and when a new page commits. This is best effort and
+  depends on WebKit's temporary folder naming. Original files stay in Files.
 - CSV exports come from the signed-in WebKit session. The app validates the
   origin, route, status and MIME type, stages a randomly named temporary file,
   and removes it after reading the download. The user chooses where to keep

@@ -46,7 +46,7 @@ def xcodebuild(destination, action, *settings)
       "-parallel-testing-enabled", "NO", *settings, action)
 end
 
-def simulator
+def simulator(family)
   listing, status = Open3.capture2("xcrun", "simctl", "list", "runtimes", "--json")
   abort "Could not read installed runtimes" unless status.success?
   runtimes = JSON.parse(listing).fetch("runtimes").select do |item|
@@ -54,9 +54,11 @@ def simulator
   end
   runtime = runtimes.max_by { |item| item["version"].split(".").map(&:to_i) }
   abort "Install an iOS 17 or newer runtime in Xcode Settings → Components." unless runtime
-  devices = runtime.fetch("supportedDeviceTypes", []).select { |d| d["name"].start_with?("iPhone") }
-  device = devices.find { |d| d["name"] == "iPhone 16" } || devices.first
-  abort "No supported iPhone in this runtime" unless device
+  devices = runtime.fetch("supportedDeviceTypes", []).select { |d| d["name"].start_with?(family) }
+  preferred = family == "iPad" ? "iPad (A16)" : "iPhone 16"
+  device = devices.find { |d| d["name"] == preferred } || devices.first
+  abort "No supported #{family} in this runtime" unless device
+  puts "Testing on #{device.fetch('name')} with #{runtime.fetch('name')}"
   id, status = Open3.capture2("xcrun", "simctl", "create", "Worth QA #{SecureRandom.hex(4)}",
                               device.fetch("identifier"), runtime.fetch("identifier"))
   id = id.strip
@@ -136,10 +138,10 @@ when "webkit"
         "ios/Worth/WorthBrowser.swift", "ios/Tests/WebKitChecks.swift", "-o", executable)
     with_ledger { |port| run(executable, "--disposable", port.to_s) }
   end
-when "test"
+when "test", "test-ipad"
   xcode!
   check
-  simulator do |id|
+  simulator(MODE == "test-ipad" ? "iPad" : "iPhone") do |id|
     with_ledger do |port|
       xcodebuild("platform=iOS Simulator,id=#{id}", "test", "WORTH_HOST=",
                  "WORTH_LOCAL_PORT=#{port}", "WORTH_DEBUG_ID=app.worth.mobile.ios.qa")
@@ -152,5 +154,5 @@ when "devices"
   xcode!
   run("xcrun", "simctl", "list", "devices", "available")
 else
-  abort "Usage: bin/ios {check|webkit|build|devices|test}"
+  abort "Usage: bin/ios {check|webkit|build|devices|test|test-ipad}"
 end
