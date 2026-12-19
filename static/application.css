@@ -61,7 +61,7 @@ button, input[type=submit], .primary-button, .secondary-button, .danger-button, 
   background: var(--surface); color: var(--ink); font-size: 13px; font-weight: 600; line-height: 22px;
   text-align: center; text-decoration: none; white-space: normal; cursor: pointer;
 }
-button:hover, input[type=submit]:hover, .secondary-button:hover { background: var(--soft); border-color: #91aaa8; text-decoration: none; }
+button.button-secondary:enabled:hover, input[type=submit]:hover, .secondary-button:hover { background: var(--soft); border-color: #91aaa8; text-decoration: none; }
 .primary-button, input.primary-button, button.primary-button { background: var(--teal); border-color: var(--teal); color: #fff; }
 .primary-button:hover, input.primary-button:hover, button.primary-button:hover { background: var(--teal-hover); border-color: var(--teal-hover); text-decoration: none; }
 .secondary-button { color: var(--teal); }

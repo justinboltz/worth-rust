@@ -8,7 +8,7 @@ assert.match(origin || '', /^http:\/\/localhost:\d+$/);
 
 async function main() {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
-  const ctx = await browser.newContext({baseURL: origin});
+  const ctx = await browser.newContext({baseURL: origin, reducedMotion: 'reduce'});
   await ctx.route('**/*', route => new URL(route.request().url()).origin === origin
     ? route.continue() : route.abort());
   const page = await ctx.newPage();
@@ -35,6 +35,14 @@ async function main() {
       const denied = await ctx.request.get(origin + '/transactions', {maxRedirects:0});
       assert.equal(denied.status(),303);
       assert.equal(denied.headers().location, '/sign_in');
+      // iOS Safari keeps :hover after the passkey dialog closes. The retry
+      // button must keep its primary surface behind the white label.
+      const retry = page.getByRole('button', {name:'Use a passkey', exact:true});
+      const background = () => retry.evaluate(el => getComputedStyle(el).backgroundColor);
+      await page.mouse.move(0,0);
+      const primary = await background();
+      await retry.hover();
+      assert.equal(await background(), primary, 'Passkey hover lost its primary background');
       await click('Use a passkey');
     }
     await heading('Overview');
