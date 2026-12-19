@@ -51,3 +51,16 @@ RustSec initially reported 11 findings in the lockfile. Updating ZIP to 9.7.3 an
 Run `bin/audit-dependencies` with cargo-audit 0.23.0 on the intended build system. It lists every finding and fails on vulnerabilities in the normal or build dependency tree for that system. The separate weekly Linux workflow uses the same command. The stricter `bin/audit-dependencies --lockfile` includes optional packages in the failure criteria. Both findings above were still present in the local audit at RustSec revision `5b2b7853b76ff541d8c5af72de0f8b919abed179`. This scan does not cover the OS image, Gradle dependencies or JavaScript.
 
 Use `cargo audit` and `cargo tree --locked --edges normal,build` to repeat those checks. Run `cargo test --locked --lib` and `cargo test --locked --test domain` for database-free tests. The workflow suite requires a disposable PostgreSQL admin URL through `WORTH_TEST_ADMIN_URL`. It creates and drops its own randomly named database. The WebAuthn test uses the library's software authenticator in a test-only dependency to simulate user verification. This exercises the server protocol and database state transitions. For a browser recovery rehearsal, use a fresh disposable server with open registration and an HTTP localhost origin. Set `WORTH_QA_ORIGIN` to that exact URL and run `node tests/backup-passkey.cjs` with Playwright and Chrome available. It creates an account with virtual authenticators and leaves it in the disposable database. Hardware, biometric accuracy, native app unlock and hosted configuration remain unverified.
+
+## Rehearse two active sessions
+
+On an empty disposable **local test database**, start the release build on
+loopback with open registration. With Ruby 3, CSV and BigDecimal available, run
+`WORTH_QA_ORIGIN=http://localhost:3001 ruby tests/local-load.rb --disposable`
+using the actual test port. Two sessions share one synthetic account, post
+signed amounts with four decimal places, read the ledger and dashboard, and
+compare both exports against every expected entry. The script leaves the
+account and an encrypted CSV preview for a [restore drill](recovery.md).
+It reports local latency including reads and exports, excluding sign-in.
+Size and latency on a hosted database with years of history need separate
+testing. Never point this or the browser test at a personal server.

@@ -35,6 +35,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
         with:
           components: rustfmt, clippy
+      - name: Exercise backup and health checks
+        run: ruby tests/operations.rb
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Clippy

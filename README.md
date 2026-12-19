@@ -14,7 +14,7 @@ for the optional Rails comparison/import tools and the proof checker.
 Local builds use Rust 1.88, PostgreSQL 16+, the `psql` and `createdb` tools,
 OpenSSL development headers and pkg-config. See the [security review](docs/security.md)
 for authentication, deployment settings and open risks. See [backup and recovery](docs/recovery.md)
-for an encrypted backup and a restore rehearsal.
+for scheduled backup commands, service checks and an encrypted restore rehearsal.
 
 ```sh
 bin/setup

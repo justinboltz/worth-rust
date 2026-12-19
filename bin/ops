@@ -1,0 +1,80 @@
+#!/usr/bin/env ruby
+# Distinct jobs so the HTTP monitor needs no backup, database or application secrets.
+require "net/http"
+require "time"
+
+def backup_dir
+  dir = ENV.fetch("WORTH_BACKUP_DIR", "")
+  abort "Set WORTH_BACKUP_DIR to a private absolute directory" unless dir.start_with?("/")
+  info = File.lstat(dir)
+  abort "Expected a private backup directory owned by this user" unless
+    info.directory? && info.owned? && (info.mode & 0o077).zero?
+  dir
+end
+
+def backup
+  dir = backup_dir
+  key = ENV.fetch("WORTH_BACKUP_PUBLIC_KEY", "")
+  abort "Set WORTH_BACKUP_PUBLIC_KEY to an absolute path" unless key.start_with?("/")
+  File.open(dir) do |lock|
+    abort "Another backup is running" unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+    name = Time.now.utc.strftime("worth-%Y%m%dT%H%M%SZ.dump.gpg")
+    ok = system(File.join(__dir__, "backup"), key, File.join(dir, name), out: File::NULL, err: File::NULL)
+    abort "Encrypted backup failed" unless ok
+  end
+end
+
+def freshness
+  dir = backup_dir
+  name = Dir.children(dir).grep(/\Aworth-\d{8}T\d{6}Z\.dump\.gpg\z/).max
+  abort "No scheduled backup found" unless name
+  file = File.lstat(File.join(dir, name))
+  abort "Latest backup is empty or has unsafe permissions" unless
+    file.file? && file.owned? && file.size.positive? && (file.mode & 0o077).zero?
+  # Copying or touching an old archive must not reset its age.
+  stamp = Time.strptime(name, "worth-%Y%m%dT%H%M%S%Z.dump.gpg").utc
+  now = Time.now
+  abort "Backup timestamp is in the future" if [stamp, file.mtime].max > now + 60
+  abort "Backup is over 26 hours old" if [stamp, file.mtime].min < now - 26 * 3600
+end
+
+def health
+  origin = URI.parse(ENV.fetch("WORTH_ORIGIN", ""))
+  loopback = origin.scheme == "http" && %w[localhost 127.0.0.1].include?(origin.hostname)
+  abort "Set WORTH_ORIGIN to a bare HTTPS origin or local test server" unless
+    (origin.is_a?(URI::HTTPS) || loopback) && origin.hostname && !origin.userinfo &&
+    ["", "/"].include?(origin.path) && !origin.query && !origin.fragment
+  client = Net::HTTP.new(origin.hostname, origin.port, nil)
+  client.ipaddr = "127.0.0.1" if loopback
+  client.use_ssl = !loopback
+  client.open_timeout = client.read_timeout = client.write_timeout = 5
+  client.max_retries = 0
+  client.start do |http|
+    {"/up" => "OK", "/ready" => ""}.each do |path, expected|
+      http.request(Net::HTTP::Get.new(path)) do |response|
+        abort "Worth #{path} failed" unless response.code == "200" && response["cache-control"].to_s.include?("no-store")
+        if !loopback && !response["strict-transport-security"].to_s.match?(/(?:\A|;)\s*max-age=[1-9]\d*(?:;|\z)/i)
+          abort "Missing HTTPS transport policy"
+        end
+        body = +""
+        response.read_body do |chunk|
+          abort "Unexpected #{path} response" if body.bytesize + chunk.bytesize > expected.bytesize
+          body << chunk
+        end
+        abort "Unexpected #{path} response" unless body == expected
+      end
+    end
+  end
+end
+
+File.umask(0o077)
+begin
+  case ARGV
+  when ["backup"] then backup
+  when ["freshness"] then freshness
+  when ["health"] then health
+  else abort "Usage: bin/ops backup|freshness|health"
+  end
+rescue StandardError
+  abort "Worth operations check failed. Verify configuration, permissions and service availability."
+end

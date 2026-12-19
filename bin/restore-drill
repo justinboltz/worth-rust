@@ -4,7 +4,17 @@ require "fileutils"
 require "open3"
 require "tmpdir"
 
-abort "Usage: bin/restore-drill TRUSTED.dump.gpg" unless ARGV.size == 1
+check = ARGV.first == "--check"
+ARGV.shift if check
+abort "Usage: bin/restore-drill [--check] TRUSTED.dump.gpg" unless ARGV.size == 1
+binary = File.expand_path("../target/release/worth", __dir__)
+if check
+  abort "Build the release binary first" unless File.executable?(binary)
+  abort "Provide WORTH_ORIGIN and WORTH_ENCRYPTION_KEY" if
+    ENV["WORTH_ORIGIN"].to_s.empty? || ENV["WORTH_ENCRYPTION_KEY"].to_s.empty?
+end
+# Only the optional isolated application check needs this secret.
+app_key = ENV.delete("WORTH_ENCRYPTION_KEY")
 archive = File.expand_path(ARGV.first)
 abort "Missing encrypted backup" unless File.file?(archive) && archive.end_with?(".dump.gpg")
 File.umask(0o077)
@@ -23,9 +33,12 @@ begin
          "-w", "start", **options, exception: true)
   started = true
 
+  database = "worth_rust_restore"
+  system(env, "createdb", "--no-password", "--maintenance-db=postgres", database, **options, exception: true)
+  env["PGDATABASE"] = database
   decrypt = ["gpg", "--no-options", "--batch", "--no-tty", "--disable-dirmngr", "--decrypt", archive]
   restore = [env, "pg_restore", "--no-owner", "--no-acl", "--no-password",
-             "--exit-on-error", "--single-transaction", "--dbname=postgres", {unsetenv_others: true}]
+             "--exit-on-error", "--single-transaction", "--dbname=#{database}", {unsetenv_others: true}]
   statuses = Open3.pipeline(decrypt, restore)
   abort "Backup could not be decrypted and restored" unless statuses.all?(&:success?)
 
@@ -35,12 +48,29 @@ begin
            (SELECT count(*) FROM web_sessions) + (SELECT count(*) FROM passkey_challenges)
             + (SELECT count(*) FROM auth_attempts),
            (SELECT count(*) FROM transactions t LEFT JOIN users u ON u.id=t.user_id WHERE u.id IS NULL),
-           (SELECT count(*) FROM _sqlx_migrations WHERE NOT success);
+           (SELECT count(*) FROM _sqlx_migrations WHERE NOT success),
+           (SELECT count(*) FROM transactions t JOIN accounts a ON t.account_id=a.id WHERE t.user_id<>a.user_id),
+           (SELECT count(*) FROM balance_snapshots b JOIN accounts a ON b.account_id=a.id WHERE b.user_id<>a.user_id),
+           (SELECT count(*) FROM transactions c JOIN transactions p ON c.parent_id=p.id
+            WHERE c.user_id<>p.user_id OR NOT p.is_split OR c.is_split),
+           (SELECT count(*) FROM transactions p WHERE p.is_split AND NOT p.split_needs_review
+            AND p.amount IS DISTINCT FROM (SELECT sum(c.amount) FROM transactions c WHERE c.parent_id=p.id));
   SQL
   out, status = Open3.capture2(env, "psql", "-XAtw", "-v", "ON_ERROR_STOP=1", "-c", sql, unsetenv_others: true)
   abort "Recovery queries failed" unless status.success?
   counts = out.strip.split("|").map { |v| Integer(v, 10) }
-  abort "Unexpected transient state, unowned transactions or failed migrations" unless counts.size == 7 && counts.last(3).all?(&:zero?)
+  abort "Restored session, ownership, split or migration checks failed" unless counts.size == 11 && counts.drop(4).all?(&:zero?)
+  if check
+    # No worker or listener. The private socket is the only route to this cluster.
+    app = {
+      "PATH" => env.fetch("PATH"),
+      "WORTH_ASSET_ROOT" => File.expand_path("..", __dir__),
+      "WORTH_ENCRYPTION_KEY" => app_key, "WORTH_ORIGIN" => ENV.fetch("WORTH_ORIGIN"),
+      "DATABASE_URL" => "postgresql://worth_restore@localhost:5432/#{database}?host=#{root}"
+    }
+    success = system(app, binary, "check", chdir: root, err: File::NULL, **options)
+    abort "Restored application check failed. Verify schema, origin and encryption key." unless success
+  end
   summary = "Restored #{counts[0]} users, #{counts[1]} transactions, #{counts[2]} balance snapshots and #{counts[3]} passkeys. No active sessions."
 ensure
   if started || File.exist?(File.join(data, "postmaster.pid"))
@@ -49,3 +79,4 @@ ensure
   FileUtils.remove_entry_secure(root)
 end
 puts summary
+puts "Restored application preflight passed." if check
