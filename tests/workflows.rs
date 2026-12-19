@@ -1021,11 +1021,11 @@ async fn passkey_workflow(pool: &PgPool) -> Result<()> {
     let credential = device
         .do_registration(origin.clone(), serde_json::from_value(options)?)
         .unwrap();
-    let reg = json!({"credential":credential});
+    let reg = json!({"credential":credential,"label":"Primary phone"});
     owner
         .api("register/finish", reg.clone(), StatusCode::OK)
         .await;
-    assert!(owner.get("/password/edit").await.contains("Passkey 1"));
+    assert!(owner.get("/password/edit").await.contains("Primary phone"));
     state
         .clone()
         .with_origin(origin.as_str())?
@@ -1135,7 +1135,12 @@ async fn passkey_workflow(pool: &PgPool) -> Result<()> {
             StatusCode::OK,
         )
         .await;
-    assert!(owner.get("/password/edit").await.contains("Passkey 2"));
+    let after_register = owner.get("/password/edit").await;
+    assert!(after_register.contains("Passkey 2"));
+    assert!(!after_register.contains("Remove Primary phone"));
+    owner
+        .api("remove", remove.clone(), StatusCode::FORBIDDEN)
+        .await;
     sqlx::query(
         "UPDATE web_sessions SET verified_at=now()-interval '6 minutes' WHERE token_hash=$1",
     )
@@ -1160,7 +1165,16 @@ async fn passkey_workflow(pool: &PgPool) -> Result<()> {
             StatusCode::OK,
         )
         .await;
-    owner.get("/password/edit").await;
+    let security = owner.get("/password/edit").await;
+    assert!(security.contains("Remove Primary phone"));
+    assert!(security.contains("Used to sign in"));
+    let keep_id: i64 = sqlx::query_scalar("SELECT id FROM passkeys WHERE id<>$1")
+        .bind(first_id)
+        .fetch_one(pool)
+        .await?;
+    let mut keep = current.clone();
+    keep["id"] = json!(keep_id);
+    owner.api("remove", keep, StatusCode::FORBIDDEN).await;
     owner.api("remove", remove, StatusCode::OK).await;
     owner.denied().await;
     owner.get("/sign_in").await;

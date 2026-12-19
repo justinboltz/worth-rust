@@ -124,9 +124,11 @@ pub async fn page(
                 context["session_count"] = json!(sessions);
                 context["security_events"] = json!(events);
                 context["passkeys_enabled"] = json!(state.webauthn.is_some());
-                let keys: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'added',created_at::date,'used',last_used_at::date)
-                    FROM passkeys WHERE user_id=$1 ORDER BY id")
-                    .bind(user).fetch_all(&mut *conn).await?;
+                let keys: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',k.id,'label',k.label,'added',k.created_at::date,'used',k.last_used_at::date,
+                     'current',s.sign_in_passkey_id=k.id,'can_remove',s.sign_in_passkey_id<>k.id AND s.verified_at>now()-interval '5 minutes')
+                    FROM passkeys k JOIN web_sessions s ON k.user_id=s.user_id
+                    WHERE k.user_id=$1 AND s.token_hash=$2 ORDER BY k.id")
+                    .bind(user).bind(domain::hash(&session.token)).fetch_all(&mut *conn).await?;
                 context["passkeys"] = json!(keys);
             }
             context["title"] = json!(match section {

@@ -11,6 +11,7 @@ function showPasskeyAvailability() {
   const panel = document.querySelector('[data-passkey-panel]');
   if (!panel?.querySelector('[data-passkey]') || supportsPasskeys()) return;
   // Do not prompt for a password when this view cannot start a ceremony.
+  panel.querySelector('[data-passkey-label]')?.closest('label')?.remove();
   panel.querySelector('[data-passkey-password]')?.closest('label')?.remove();
   panel.querySelectorAll('[data-passkey]').forEach(button => button.remove());
   panel.querySelector('[role=status]').textContent =
@@ -66,7 +67,9 @@ document.addEventListener('click', async event => {
     const credential = action === 'register'
       ? await navigator.credentials.create({publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options.publicKey)})
       : await navigator.credentials.get({publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey)});
-    const result = await post(action + '/finish', {credential: credential.toJSON()});
+    const proof = {credential: credential.toJSON()};
+    if (action === 'register') proof.label = panel.querySelector('[data-passkey-label]').value.trim();
+    const result = await post(action + '/finish', proof);
     if (result) window.location.replace(action === 'register' ? '/password/edit' : '/');
   } catch {
     status.textContent = 'Could not complete verification. Try your passkey again or restart sign-in.';

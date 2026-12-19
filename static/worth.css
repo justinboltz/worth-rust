@@ -13,7 +13,8 @@
 .security-history {list-style:none;margin:0;padding:0}
 .security-history li,.key-entry {display:flex;flex-wrap:wrap;gap:.35rem .75rem;align-items:center;justify-content:space-between;border-top:1px solid #dfe8e4;padding:.85rem 0}
 .security-history time {font-size:.8rem;color:#536861;font-variant-numeric:tabular-nums}
-.key-entry {margin-top:.8rem}
+.key-entry {margin-top:.8rem;overflow-wrap:anywhere}
+.key-entry > * {min-width:0;max-width:100%}
 .key-entry p {margin:0}
 @media(max-width:1030px){.security-grid {display:block}}
 @media(max-width:560px){.security-grid button {width:100%;min-height:44px}.security-history li{display:grid}}

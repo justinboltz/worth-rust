@@ -365,13 +365,19 @@ pub fn random_token() -> String {
         uuid::Uuid::new_v4().simple()
     )
 }
+enum Verification {
+    None,
+    Registered,
+    SignedIn(i64),
+}
+
 // Commit the credential change, security history and new session together.
 // Do not issue a new cookie until all three have succeeded.
 async fn rotate(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     session: &mut Session,
     user: Option<Value>,
-    verified: bool,
+    verification: Verification,
     event: Option<&'static str>,
 ) -> Result<()> {
     let token = random_token();
@@ -397,7 +403,16 @@ async fn rotate(
     .bind(domain::hash(&session.token))
     .fetch_one(&mut *tx)
     .await?;
-    sqlx::query("INSERT INTO web_sessions(token_hash,csrf_token,user_id,user_session_token,verified_at) VALUES($1,$2,$3,$4,CASE WHEN $5 THEN now() END)").bind(domain::hash(&token)).bind(&csrf).bind(user.as_ref().map(|u|u.id("id"))).bind(user.as_ref().map(|u|u.s("session_token"))).bind(verified).execute(&mut *tx).await?;
+    let sign_in_key = match verification {
+        Verification::SignedIn(id) => Some(id),
+        _ => None,
+    };
+    sqlx::query("INSERT INTO web_sessions(token_hash,csrf_token,user_id,user_session_token,verified_at,sign_in_passkey_id)
+            VALUES($1,$2,$3,$4,CASE WHEN $5 THEN now() END,$6)")
+        .bind(domain::hash(&token)).bind(&csrf).bind(user.as_ref().map(|u|u.id("id")))
+        .bind(user.as_ref().map(|u|u.s("session_token")))
+        .bind(!matches!(verification,Verification::None)).bind(sign_in_key)
+        .execute(&mut *tx).await?;
     tx.commit().await?;
     session.token = token;
     session.csrf = csrf;
@@ -681,7 +696,14 @@ async fn sign_out_everywhere(state: &AppState, session: &mut Session) -> Result<
         .bind(domain::hash(&session.token))
         .execute(&mut *tx)
         .await?;
-    rotate(tx, session, None, false, Some("signed_out_everywhere")).await?;
+    rotate(
+        tx,
+        session,
+        None,
+        Verification::None,
+        Some("signed_out_everywhere"),
+    )
+    .await?;
     Ok(redirect("/sign_in", "Signed out of Worth on all devices."))
 }
 
@@ -692,7 +714,14 @@ async fn authenticate(
     p: &Value,
 ) -> Result<Response> {
     if path == "/sign_out" {
-        rotate(state.pool.begin().await?, session, None, false, None).await?;
+        rotate(
+            state.pool.begin().await?,
+            session,
+            None,
+            Verification::None,
+            None,
+        )
+        .await?;
         return Ok(Redirect::to("/sign_in").into_response());
     }
     let fields = if p["user"].is_object() { &p["user"] } else { p };
@@ -711,7 +740,14 @@ async fn authenticate(
         let digest = passwords::digest(password, fields.s("password_confirmation")).await?;
         let mut tx = state.pool.begin().await?;
         let user=sqlx::query_scalar::<_,Value>("INSERT INTO users(email,password_digest,session_token) VALUES($1,$2,$3) RETURNING to_jsonb(users)").bind(email).bind(digest).bind(random_token()).fetch_one(&mut *tx).await?;
-        rotate(tx, session, Some(user), false, Some("account_created")).await?;
+        rotate(
+            tx,
+            session,
+            Some(user),
+            Verification::None,
+            Some("account_created"),
+        )
+        .await?;
         return Ok(Redirect::to("/").into_response());
     } else {
         let user: Option<Value> =
@@ -735,7 +771,7 @@ async fn authenticate(
         state.pool.begin().await?,
         session,
         Some(user),
-        false,
+        Verification::None,
         Some("signed_in"),
     )
     .await?;
@@ -761,7 +797,14 @@ pub async fn change_password(
     .await?;
     let mut tx = state.pool.begin().await?;
     let user:Value=sqlx::query_scalar("UPDATE users SET password_digest=$1,session_token=$2,updated_at=now() WHERE id=$3 AND session_token=$4 RETURNING to_jsonb(users)").bind(digest).bind(random_token()).bind(user.id("id")).bind(user.s("session_token")).fetch_one(&mut *tx).await?;
-    rotate(tx, session, Some(user), false, Some("password_changed")).await?;
+    rotate(
+        tx,
+        session,
+        Some(user),
+        Verification::None,
+        Some("password_changed"),
+    )
+    .await?;
     Ok(redirect(
         "/",
         "Password changed; other sessions have been signed out.",

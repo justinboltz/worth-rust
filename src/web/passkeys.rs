@@ -64,7 +64,14 @@ pub(super) async fn begin_login(
         .as_ref()
         .context("Passkey sign-in is unavailable. Contact the Worth operator.")?;
     let (options, secret) = auth.start_passkey_authentication(&credentials)?;
-    rotate(state.pool.begin().await?, session, None, false, None).await?;
+    rotate(
+        state.pool.begin().await?,
+        session,
+        None,
+        Verification::None,
+        None,
+    )
+    .await?;
     remember(state, session, user, "login", json!(secret), json!(options)).await?;
     Ok(true)
 }
@@ -142,6 +149,16 @@ async fn ceremony(
             ));
         }
         let mut tx = state.pool.begin().await?;
+        let confirmed:bool=sqlx::query_scalar("SELECT EXISTS(
+            SELECT FROM web_sessions s JOIN passkeys k ON k.id=s.sign_in_passkey_id AND k.user_id=s.user_id
+            WHERE s.user_id=$1 AND s.token_hash=$2 AND k.id<>$3 AND s.verified_at>now()-interval '5 minutes')")
+            .bind(id).bind(domain::hash(&session.token)).bind(p.id("id")).fetch_one(&mut *tx).await?;
+        if !confirmed {
+            return Ok(problem(
+                StatusCode::FORBIDDEN,
+                "Sign in with a different passkey that you plan to keep, then try again within five minutes.",
+            ));
+        }
         invalidate(&mut tx, user).await?;
         let result = sqlx::query("DELETE FROM passkeys WHERE user_id=$1 AND id=$2")
             .bind(id)
@@ -150,7 +167,14 @@ async fn ceremony(
             .await?;
         ensure!(result.rows_affected() == 1, "Missing credential");
         // End this session too. The remaining key must verify before further use.
-        rotate(tx, session, None, false, Some("passkey_removed")).await?;
+        rotate(
+            tx,
+            session,
+            None,
+            Verification::None,
+            Some("passkey_removed"),
+        )
+        .await?;
         return Ok(axum::Json(json!({"redirect":"/sign_in"})).into_response());
     }
     let handle: String = sqlx::query_scalar(
@@ -199,7 +223,7 @@ async fn finish(
     .bind(version)
     .fetch_one(&mut *tx)
     .await?;
-    let next = if purpose == "register" {
+    let (next, verification) = if purpose == "register" {
         ensure!(
             session.user.as_ref().is_some_and(|u| u.id("id") == id),
             "Sign in required"
@@ -208,14 +232,21 @@ async fn finish(
             &serde_json::from_value(p["credential"].clone())?,
             &serde_json::from_value(secret)?,
         )?;
-        sqlx::query("INSERT INTO passkeys(user_id,credential_id,credential) VALUES ($1,$2,$3)")
+        let label = p.s("label").trim();
+        if label.chars().count() > 64 || label.chars().any(char::is_control) {
+            return Ok(problem(
+                StatusCode::BAD_REQUEST,
+                "Use a passkey name of up to 64 characters.",
+            ));
+        }
+        sqlx::query("INSERT INTO passkeys(user_id,credential_id,credential,label) VALUES ($1,$2,$3,NULLIF($4,''))")
             .bind(id)
             .bind(key.cred_id().as_ref())
-            .bind(json!(key))
+            .bind(json!(key)).bind(label)
             .execute(&mut *tx)
             .await?;
         user = invalidate(&mut tx, &user).await?;
-        "/password/edit"
+        ("/password/edit", Verification::Registered)
     } else {
         let result = auth.finish_passkey_authentication(
             &serde_json::from_value(p["credential"].clone())?,
@@ -232,9 +263,9 @@ async fn finish(
         let mut key: Passkey = serde_json::from_value(stored)?;
         key.update_credential(&result)
             .context("Unknown credential")?;
-        sqlx::query("UPDATE passkeys SET credential=$1,last_used_at=now() WHERE user_id=$2 AND credential_id=$3")
-            .bind(json!(key)).bind(id).bind(result.cred_id().as_ref()).execute(&mut *tx).await?;
-        "/"
+        let key_id=sqlx::query_scalar("UPDATE passkeys SET credential=$1,last_used_at=now() WHERE user_id=$2 AND credential_id=$3 RETURNING id")
+            .bind(json!(key)).bind(id).bind(result.cred_id().as_ref()).fetch_one(&mut *tx).await?;
+        ("/", Verification::SignedIn(key_id))
     };
     // Persist the RP only after verification, under the same account lock.
     let rp = auth.get_allowed_origins()[0]
@@ -253,7 +284,7 @@ async fn finish(
     } else {
         "passkey_sign_in"
     };
-    rotate(tx, session, Some(user), true, Some(event)).await?;
+    rotate(tx, session, Some(user), verification, Some(event)).await?;
     Ok(axum::Json(json!({"redirect":next})).into_response())
 }
 

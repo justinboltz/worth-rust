@@ -21,7 +21,8 @@
         <p class="backup-note"><strong>Plan for a lost device.</strong> Add a second passkey on an independent device after setup. Losing all your passkeys will lock you out.</p>
       {% endif %}
       {% if passkeys_enabled %}
-        {% if passkeys %}<p class="small muted">To make changes, sign in with a passkey within the last five minutes. Removing a passkey signs you out everywhere.</p>{% endif %}
+        {% if passkeys %}<p class="small muted">Lost a device? Sign in with the passkey you want to keep. Within five minutes you can remove the other passkey and sign out everywhere.</p>{% endif %}
+        <label class="field"><span>New passkey name (optional)</span><input type="text" data-passkey-label autocomplete="off" maxlength="64" placeholder="For example, backup security key"></label>
         <label class="field"><span>Current password for passkey changes</span><input type="password" autocomplete="current-password" data-passkey-password></label>
         <button type="button" class="button-primary" data-passkey="register">{% if passkeys %}Add another passkey{% else %}Enable with a passkey{% endif %}</button>
         <p role="status" aria-live="polite"></p>
@@ -31,11 +32,12 @@
       {% endif %}
       {% for key in passkeys %}
         <div class="key-entry">
-          <div><strong>Passkey {{ loop.index }}</strong>
+          <div><strong>{% if key.label %}{{ key.label }}{% else %}Passkey {{ loop.index }}{% endif %}</strong>
+            {% if key.current %}<span class="security-state enabled">Used to sign in</span>{% endif %}
             <p class="small muted">Added {{ key.added }} · Last used {{ key.used or 'never' }}</p>
           </div>
-          {% if passkeys_enabled and passkeys|length>1 %}
-            <button type="button" data-passkey="remove" data-id="{{ key.id }}" class="button-secondary danger">Remove passkey {{ loop.index }}</button>
+          {% if passkeys_enabled and passkeys|length>1 and key.can_remove %}
+            <button type="button" data-passkey="remove" data-id="{{ key.id }}" class="button-secondary danger">Remove {% if key.label %}{{ key.label }}{% else %}passkey {{ loop.index }}{% endif %}</button>
           {% endif %}
         </div>
       {% endfor %}
