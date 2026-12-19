@@ -5,6 +5,7 @@
 /backups/
 /tmp/
 *.dump
+*.dump.gpg
 *.sql.gz
 .DS_Store
 /android/.gradle/

@@ -1,0 +1,36 @@
+#!/usr/bin/env ruby
+# Stream a custom-format PostgreSQL dump to an independently held public key.
+require "open3"
+require "tempfile"
+require "tmpdir"
+
+abort "Usage: bin/backup RECIPIENT_PUBLIC_KEY DESTINATION.dump.gpg" unless ARGV.size == 2
+key, output = ARGV.map { |path| File.expand_path(path) }
+abort "Provide one verified recipient public key" unless File.file?(key) && File.readable?(key)
+abort "Choose a new .dump.gpg destination" unless output.end_with?(".dump.gpg") && !File.exist?(output)
+database = ENV.fetch("PGDATABASE", "")
+host = ENV.fetch("PGHOST", "")
+abort "Set PGDATABASE to a Worth Rust database" unless database.match?(/\Aworth_rust_[A-Za-z0-9_]+\z/)
+abort "Set a single PGHOST" if host.empty? || host.include?(",")
+abort "Use a private socket or PGSSLMODE=verify-full" unless host.start_with?("/") || ENV["PGSSLMODE"] == "verify-full"
+abort "Use explicit PostgreSQL settings" if ENV.key?("PGSERVICE") || ENV.key?("PGHOSTADDR")
+
+File.umask(0o077)
+dump = %w[pg_dump --format=custom --no-owner --no-acl --no-password --lock-wait-timeout=10s]
+%w[web_sessions passkey_challenges auth_attempts].each do |table|
+  dump << "--exclude-table-data=public.#{table}"
+end
+Dir.mktmpdir("worth-public-") do |home|
+  # No configured default recipients or network key lookup. The backup host
+  # needs only the public certificate supplied by the operator.
+  encrypt = ["gpg", "--no-options", "--homedir", home, "--batch", "--no-tty", "--no-autostart",
+             "--disable-dirmngr", "--recipient-file", key, "--compress-level", "0", "--encrypt"]
+  Tempfile.create(".worth-", File.dirname(output)) do |file|
+    statuses = Open3.pipeline(dump, encrypt, out: file)
+    abort "Backup failed. No archive published." unless statuses.all?(&:success?) && file.size.positive?
+    file.fsync
+    # Atomic, exclusive publication on the same filesystem. Never replace an older backup.
+    File.link(file.path, output)
+  end
+end
+puts "Encrypted Worth backup created."

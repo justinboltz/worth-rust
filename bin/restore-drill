@@ -1,0 +1,51 @@
+#!/usr/bin/env ruby
+# Only open trusted Worth archives on a dedicated recovery host.
+require "fileutils"
+require "open3"
+require "tmpdir"
+
+abort "Usage: bin/restore-drill TRUSTED.dump.gpg" unless ARGV.size == 1
+archive = File.expand_path(ARGV.first)
+abort "Missing encrypted backup" unless File.file?(archive) && archive.end_with?(".dump.gpg")
+File.umask(0o077)
+# Ignore every inherited PG* variable, database URL and service file.
+env = {"PATH" => ENV.fetch("PATH"), "LC_ALL" => "C"}
+root = Dir.mktmpdir("worth-drill-", "/tmp")
+data = File.join(root, "data")
+started = false
+begin
+  env.merge!("PGHOST" => root, "PGDATABASE" => "postgres", "PGPORT" => "5432", "PGUSER" => "worth_restore")
+  options = {unsetenv_others: true, out: File::NULL}
+  system(env, "initdb", "-D", data, "-U", "worth_restore", "--encoding=UTF8", "--no-locale",
+         "--auth-local=trust", "--auth-host=reject", **options, exception: true)
+  server = "-c listen_addresses='' -c unix_socket_permissions=0700 -k #{root} -p 5432"
+  system(env, "pg_ctl", "-D", data, "-o", server, "-l", File.join(root, "postgres.log"),
+         "-w", "start", **options, exception: true)
+  started = true
+
+  decrypt = ["gpg", "--no-options", "--batch", "--no-tty", "--disable-dirmngr", "--decrypt", archive]
+  restore = [env, "pg_restore", "--no-owner", "--no-acl", "--no-password",
+             "--exit-on-error", "--single-transaction", "--dbname=postgres", {unsetenv_others: true}]
+  statuses = Open3.pipeline(decrypt, restore)
+  abort "Backup could not be decrypted and restored" unless statuses.all?(&:success?)
+
+  sql = <<~SQL
+    SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM transactions),
+           (SELECT count(*) FROM balance_snapshots), (SELECT count(*) FROM passkeys),
+           (SELECT count(*) FROM web_sessions) + (SELECT count(*) FROM passkey_challenges)
+            + (SELECT count(*) FROM auth_attempts),
+           (SELECT count(*) FROM transactions t LEFT JOIN users u ON u.id=t.user_id WHERE u.id IS NULL),
+           (SELECT count(*) FROM _sqlx_migrations WHERE NOT success);
+  SQL
+  out, status = Open3.capture2(env, "psql", "-XAtw", "-v", "ON_ERROR_STOP=1", "-c", sql, unsetenv_others: true)
+  abort "Recovery queries failed" unless status.success?
+  counts = out.strip.split("|").map { |v| Integer(v, 10) }
+  abort "Unexpected transient state, unowned transactions or failed migrations" unless counts.size == 7 && counts.last(3).all?(&:zero?)
+  summary = "Restored #{counts[0]} users, #{counts[1]} transactions, #{counts[2]} balance snapshots and #{counts[3]} passkeys. No active sessions."
+ensure
+  if started || File.exist?(File.join(data, "postmaster.pid"))
+    system(env, "pg_ctl", "-D", data, "-m", "fast", "-w", "stop", **options, exception: true)
+  end
+  FileUtils.remove_entry_secure(root)
+end
+puts summary
