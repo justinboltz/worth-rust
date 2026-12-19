@@ -71,7 +71,12 @@ document.addEventListener('click', async (event) => {
     } catch(error) { status.textContent=error.message; connect.disabled=false; }
   }
 });
-function responsiveAccounts(){const panel=document.querySelector('.accounts-panel');if(panel&&matchMedia('(max-width:700px)').matches)panel.open=false;}
+const compactAccounts = matchMedia('(max-width:700px)');
+function responsiveAccounts() {
+  const panel = document.querySelector('.accounts-panel');
+  if (panel && compactAccounts.matches) panel.open = false;
+}
+compactAccounts.addEventListener('change', responsiveAccounts);
 document.addEventListener('DOMContentLoaded',responsiveAccounts);
 document.addEventListener('turbo:load',responsiveAccounts);
 

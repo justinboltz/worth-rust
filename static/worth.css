@@ -25,3 +25,39 @@
 .preview-name {overflow-wrap:anywhere}
 .import-heading .actions form,.import-draft form {margin:0}
 @media(max-width:560px){.import-draft .actions{width:100%;justify-content:space-between}.import-draft .actions>*{flex:1 1 8rem}.import-draft button,.import-draft a{display:flex;align-items:center;min-height:44px;width:100%}}
+.ledger-rows .select-rows span { display: none; }
+@media (max-width: 700px) {
+  /* Preserve the amount and description together on small screens. */
+  .ledger-rows, .ledger-rows thead, .ledger-rows thead tr, .ledger-rows tbody { display: block; }
+  .ledger-rows th:not(.select-rows) {
+    position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%);
+  }
+  .ledger-rows .select-rows { display: block; padding: 0; }
+  .ledger-rows .select-rows label { display: flex; align-items: center; min-height: 44px; cursor: pointer; }
+  .ledger-rows .select-rows span { display: inline; font-size: .8rem; letter-spacing: 0; text-transform: none; }
+  .ledger-rows input[type=checkbox] { width: 20px; height: 20px; margin: 2px 8px 2px 0; }
+  .ledger-rows tbody tr {
+    display: grid; grid-template-columns: minmax(0, 1fr) fit-content(49%);
+    grid-template-areas: "item amount" "category date" "account account";
+    padding: .8rem 0; column-gap: .45rem; border-bottom: 1px solid var(--line);
+  }
+  .ledger-rows.with-selection tbody tr {
+    grid-template-columns: auto minmax(0, 1fr) fit-content(49%);
+    grid-template-areas: "select item amount" "select category date" "select account account";
+  }
+  .ledger-rows tbody tr:last-child { border-bottom: 0; }
+  .ledger-rows tbody td { padding: 0; border: 0; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+  .ledger-rows td.select-row { grid-area: select; }
+  .ledger-rows td.ledger-item { grid-area: item; font-size: .94rem; }
+  .ledger-rows td.number { grid-area: amount; text-align: right; font-size: .94rem; font-weight: 650; }
+  .ledger-rows .ledger-date, .ledger-rows .ledger-account, .ledger-rows .ledger-category {
+    font-size: .8rem; color: var(--worth-muted);
+  }
+  .ledger-rows td.ledger-date { grid-area: date; text-align: right; }
+  .ledger-rows td.ledger-category { grid-area: category; }
+  .ledger-rows td.ledger-account { grid-area: account; }
+  .ledger-rows td.empty { grid-column: 1 / -1; }
+}
+@supports (-webkit-touch-callout: none) {
+  .field input, .field select, .field textarea, input[type=file], textarea, select { font-size: 16px; }
+}
