@@ -88,7 +88,7 @@ private struct LedgerWindow: View {
                 }
             }
         }
-        .onAppear {
+        .onAppear { [browser] in
             browser.openBrowser = { [weak browser, openURL] url in
                 openURL(url) { accepted in
                     if !accepted { browser?.message = "Open Worth in a browser to continue." }

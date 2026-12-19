@@ -22,7 +22,9 @@ end
 def check
   run("plutil", "-lint", "#{PROJECT}/project.pbxproj", *Dir["ios/Worth/*.plist"])
   # Parse iOS-only source even on Macs with only the Command Line Tools.
-  run("swiftc", "-frontend", "-parse", "-target", "arm64-apple-ios17.0-simulator",
+  sdk, status = Open3.capture2("xcrun", "--sdk", "iphonesimulator", "--show-sdk-path", err: File::NULL)
+  sdk_flags = status.success? ? ["-sdk", sdk.strip] : []
+  run("swiftc", "-frontend", "-parse", *sdk_flags, "-target", "arm64-apple-ios17.0-simulator",
       "-D", "DEBUG", *Dir["ios/{Worth,WorthUITests}/*.swift"], "ios/Tests/WebKitChecks.swift")
   run("swiftc", "-swift-version", "5", "-warnings-as-errors", "-typecheck", *Dir["ios/Worth/*.swift"])
   Dir.mktmpdir("worth-check-") do |folder|
