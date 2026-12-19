@@ -74,3 +74,20 @@ document.addEventListener('click', async (event) => {
 function responsiveAccounts(){const panel=document.querySelector('.accounts-panel');if(panel&&matchMedia('(max-width:700px)').matches)panel.open=false;}
 document.addEventListener('DOMContentLoaded',responsiveAccounts);
 document.addEventListener('turbo:load',responsiveAccounts);
+
+function showLocalTimes() {
+  const times = document.querySelectorAll('[data-local-time]');
+  if (times.length) {
+    const clock = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    for (const time of times) {
+      const instant = new Date(time.dateTime);
+      if (Number.isFinite(instant.valueOf())) {
+        time.title = instant.toUTCString();
+        time.textContent = clock.format(instant);
+      }
+    }
+  }
+}
+document.addEventListener('DOMContentLoaded', showLocalTimes);
+document.addEventListener('turbo:render', showLocalTimes);
+document.addEventListener('turbo:load', showLocalTimes);

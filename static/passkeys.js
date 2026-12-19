@@ -8,17 +8,6 @@ function supportsPasskeys() {
 }
 
 function showPasskeyAvailability() {
-  const times = document.querySelectorAll('[data-security-time]');
-  if (times.length) {
-    const clock = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-    for (const time of times) {
-      const instant = new Date(time.dateTime);
-      if (Number.isFinite(instant.valueOf())) {
-        time.title = instant.toUTCString();
-        time.textContent = clock.format(instant);
-      }
-    }
-  }
   const panel = document.querySelector('[data-passkey-panel]');
   if (!panel?.querySelector('[data-passkey]') || supportsPasskeys()) return;
   // Do not prompt for a password when this view cannot start a ceremony.

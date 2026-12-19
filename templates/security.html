@@ -69,7 +69,7 @@
       <p class="small muted">Up to 10 events from the last 90 days.</p>
       <ul class="security-history">
         {% for event in security_events %}
-          <li><span>{{ labels[event.kind] }}</span><time datetime="{{ event.when|replace(' ','T') }}Z" data-security-time>{{ event.when }} UTC</time></li>
+          <li><span>{{ labels[event.kind] }}</span><time datetime="{{ event.when|replace(' ','T') }}Z" data-local-time>{{ event.when }} UTC</time></li>
         {% else %}<li>New sign-ins and security changes will appear here.</li>{% endfor %}
       </ul>
     </section>

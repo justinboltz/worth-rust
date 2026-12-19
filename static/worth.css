@@ -17,3 +17,10 @@
 .key-entry p {margin:0}
 @media(max-width:1030px){.security-grid {display:block}}
 @media(max-width:560px){.security-grid button {width:100%;min-height:44px}.security-history li{display:grid}}
+
+.import-heading, .import-draft {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1rem}
+.import-draft {padding:1rem 0;border-top:1px solid #dfe8e4}
+.import-heading > div,.import-draft > div {min-width:0;max-width:100%}
+.preview-name {overflow-wrap:anywhere}
+.import-heading .actions form,.import-draft form {margin:0}
+@media(max-width:560px){.import-draft .actions{width:100%;justify-content:space-between}.import-draft .actions>*{flex:1 1 8rem}.import-draft button,.import-draft a{display:flex;align-items:center;min-height:44px;width:100%}}

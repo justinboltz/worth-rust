@@ -1171,6 +1171,10 @@ async fn commit_csv(
             .find(|v| v.s("name") == p.s("profile_name"))
             .map(|v| v.id("id"));
         let mut settings = batch["settings"].clone();
+        if let Some(map) = settings.as_object_mut() {
+            map.remove("source_filename");
+            map.remove("encrypted_source");
+        }
         settings["headers"] = preview["mapping"].clone();
         db::save(
             conn,
@@ -1433,6 +1437,26 @@ async fn commit_tiller(conn: &mut PgConnection, batch: &Value, l: &Ledger) -> Re
         json!({"result":result,"accounts":selections,"category_mapping":mapping,"summary":preview["summary"],"warnings":preview["warnings"],"autocat_reference":preview["rules"],"changed_source_rows":rows.iter().filter(|r|r.flag("conflict")).map(|r|crate::actions::select(r,&["row","name","date","reason"])).collect::<Vec<_>>()}),
     )
 }
+fn source_aad(user: i64, id: i64) -> String {
+    format!("worth:import:{user}:{id}")
+}
+
+pub(crate) fn open_preview(batch: &mut Value, key: &[u8; 32]) -> Result<()> {
+    // Older previews from the Rails transfer have no encryption marker.
+    if batch["imported_at"].is_null() && batch["settings"].flag("encrypted_source") {
+        let text = crate::protected::decrypt(
+            key,
+            batch.s("csv_text"),
+            &source_aad(batch.id("user_id"), batch.id("id")),
+        )
+        .map_err(|_| {
+            anyhow::anyhow!("This preview could not be opened. Upload the original file again.")
+        })?;
+        batch["csv_text"] = Value::String(text);
+    }
+    Ok(())
+}
+
 pub async fn handle(state: &AppState, user: i64, path: &str, input: Input) -> Result<Response> {
     let p = &input.params;
     let mut tx = state.pool.begin().await?;
@@ -1445,7 +1469,7 @@ pub async fn handle(state: &AppState, user: i64, path: &str, input: Input) -> Re
             .uploads
             .get("file")
             .ok_or_else(|| anyhow::anyhow!("Choose a CSV or XLSX file"))?;
-        let (text, settings) = if name.to_lowercase().ends_with(".xlsx") {
+        let (text, mut settings) = if name.to_lowercase().ends_with(".xlsx") {
             let bytes = bytes.clone();
             static WORKBOOK_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
             let slot = WORKBOOK_SLOT.try_acquire().map_err(|_| {
@@ -1458,7 +1482,7 @@ pub async fn handle(state: &AppState, user: i64, path: &str, input: Input) -> Re
             .await??;
             (
                 data.to_string(),
-                json!({"format":"tiller","currency":"USD","include_duplicates":"1","source_filename":name.rsplit(['/', '\\']).next().unwrap_or(name)}),
+                json!({"format":"tiller","currency":"USD","include_duplicates":"1"}),
             )
         } else {
             if !name.to_ascii_lowercase().ends_with(".csv") {
@@ -1479,23 +1503,76 @@ pub async fn handle(state: &AppState, user: i64, path: &str, input: Input) -> Re
             };
             (text, settings)
         };
+        let filename: String = name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(name)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(255)
+            .collect();
+        settings["source_filename"] = json!(filename);
+        settings["encrypted_source"] = json!(true);
+        // Allocate the row first to bind the ciphertext to this exact preview.
         let batch = db::save(
             &mut tx,
             "import_batches",
             user,
             None,
-            json!({"csv_text":text,"settings":settings}),
+            json!({"csv_text":"","settings":settings}),
         )
         .await?;
+        let encrypted = crate::protected::encrypt(
+            &state.encryption_key,
+            &text,
+            &source_aad(user, batch.id("id")),
+        )?;
+        sqlx::query("UPDATE import_batches SET csv_text=$1 WHERE id=$2 AND user_id=$3")
+            .bind(encrypted)
+            .bind(batch.id("id"))
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         return Ok(web::redirect(
             &format!("/imports/{}", batch.id("id")),
             "Review your import before saving.",
         ));
     }
-    let id = path.rsplit('/').next().unwrap_or("").parse::<i64>()?;
+    if let Some(source) = path.strip_suffix("/discard") {
+        let id = source
+            .strip_prefix("/imports/")
+            .unwrap_or("")
+            .parse::<i64>()?;
+        let deleted = sqlx::query(
+            "DELETE FROM import_batches WHERE user_id=$1 AND id=$2
+            AND imported_at IS NULL AND preview_expires_at>now()",
+        )
+        .bind(user)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        if deleted.rows_affected() != 1 {
+            bail!("That preview is no longer available.")
+        }
+        tx.commit().await?;
+        return Ok(web::redirect(
+            "/imports/new",
+            "Preview discarded. Your ledger is unchanged.",
+        ));
+    }
+    let id = path
+        .strip_prefix("/imports/")
+        .unwrap_or("")
+        .parse::<i64>()?;
     let mut batch = db::owned(&mut tx, "import_batches", user, id).await?;
     if !batch["imported_at"].is_null() {
+        if p.get("commit_import").is_some() {
+            return Ok(web::redirect(
+                &format!("/imports/{id}"),
+                "Already imported. No additional entries were created.",
+            ));
+        }
         bail!("This batch was already imported")
     };
     let tiller = batch["settings"].s("format") == "tiller";
@@ -1512,6 +1589,7 @@ pub async fn handle(state: &AppState, user: i64, path: &str, input: Input) -> Re
         bail!("Choose a supported currency")
     };
     if p.get("commit_import").is_some() {
+        open_preview(&mut batch, &state.encryption_key)?;
         let l = Ledger::load(&mut tx, user).await?;
         if tiller {
             let receipt = commit_tiller(&mut tx, &batch, &l).await?;
@@ -1525,6 +1603,9 @@ pub async fn handle(state: &AppState, user: i64, path: &str, input: Input) -> Re
                 settings.remove("profile_name");
             }
             batch["settings"]["result"] = commit_csv(&mut tx, &batch, &l, p).await?;
+        }
+        if let Some(settings) = batch["settings"].as_object_mut() {
+            settings.remove("encrypted_source");
         }
         batch["csv_text"] = json!("Imported (source file cleared)");
         batch["imported_at"] = json!(chrono::Utc::now().naive_utc());

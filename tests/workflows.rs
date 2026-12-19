@@ -939,6 +939,7 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     session_controls(&pool).await?;
     passkey_workflow(&pool).await?;
     security_activity(&pool).await?;
+    private_previews(&pool).await?;
     // This test only ever destroys the randomly named database it created above.
     drop(a);
     drop(b);
@@ -1388,5 +1389,99 @@ async fn security_activity(pool: &PgPool) -> Result<()> {
             .await
             .contains("Signed out everywhere")
     );
+    Ok(())
+}
+
+async fn private_previews(pool: &PgPool) -> Result<()> {
+    let app = web::router(AppState::new(pool.clone(), [42; 32], false)?);
+    let mut owner = Browser::fresh(&app);
+    let mut other = Browser::fresh(&app);
+    owner.signup("uploads@example.test").await;
+    other.signup("other-uploads@example.test").await;
+    let user: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email='uploads@example.test'")
+        .fetch_one(pool)
+        .await?;
+    for discard in [true, false] {
+        let body = format!(
+            "--test\r\nContent-Disposition: form-data; name=\"authenticity_token\"\r\n\r\n{}\r\n--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"wallet.csv\"\r\nContent-Type: text/csv\r\n\r\n{}\r\n--test--\r\n",
+            owner.csrf,
+            include_str!("fixtures/mint.csv")
+        );
+        let (status, _, location) = owner
+            .request(
+                "POST",
+                "/imports",
+                body,
+                "multipart/form-data; boundary=test",
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let path = location.split('?').next().unwrap();
+        let id: i64 = path.rsplit('/').next().unwrap().parse()?;
+        assert!(owner.get("/imports/new").await.contains("wallet.csv"));
+        assert!(!other.get("/imports/new").await.contains("wallet.csv"));
+        assert!(owner.get(path).await.contains("Payroll"));
+        let drop_path = format!("{path}/discard");
+        assert_eq!(
+            other.post(&drop_path, &[]).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let stored: String =
+            sqlx::query_scalar("SELECT csv_text FROM import_batches WHERE id=$1 AND user_id=$2")
+                .bind(id)
+                .bind(user)
+                .fetch_one(pool)
+                .await?;
+        assert!(stored.starts_with("worth:v1:") && !stored.contains("Payroll"));
+        owner
+            .save(path, &[("profile_name", "Checking"), ("preview", "1")])
+            .await;
+        let after: String = sqlx::query_scalar("SELECT csv_text FROM import_batches WHERE id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(after, stored);
+        if discard {
+            owner.save(&drop_path, &[]).await;
+            assert!(!owner.get("/imports/new").await.contains("wallet.csv"));
+            let left: i64 = sqlx::query_scalar("SELECT count(*) FROM import_batches WHERE id=$1")
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(left, 0);
+            continue;
+        }
+        let mut second = Browser {
+            app: app.clone(),
+            cookie: owner.cookie.clone(),
+            csrf: owner.csrf.clone(),
+        };
+        let values = [("commit_import", "1"), ("profile_name", "Checking")];
+        let (one, two) = tokio::join!(owner.save(path, &values), second.save(path, &values));
+        assert!(one.starts_with(path) && two.starts_with(path));
+        assert!(owner.get(path).await.contains("Import receipt"));
+        assert_eq!(
+            owner.post(&drop_path, &[]).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM transactions WHERE user_id=$1")
+            .bind(user)
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(count, 2);
+        let source: String = sqlx::query_scalar("SELECT csv_text FROM import_batches WHERE id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(source, "Imported (source file cleared)");
+        let settings: Value =
+            sqlx::query_scalar("SELECT settings FROM import_profiles WHERE user_id=$1")
+                .bind(user)
+                .fetch_one(pool)
+                .await?;
+        assert!(
+            settings.get("source_filename").is_none() && settings.get("encrypted_source").is_none()
+        );
+    }
     Ok(())
 }

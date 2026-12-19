@@ -529,7 +529,8 @@ pub async fn page(
             context["screen"] = json!("imports");
             context["title"] = json!("Import data");
             if let Some(id) = id {
-                let batch = db::owned(&mut conn, "import_batches", user, id).await?;
+                let mut batch = db::owned(&mut conn, "import_batches", user, id).await?;
+                imports::open_preview(&mut batch, &state.encryption_key)?;
                 if batch["imported_at"].is_null() {
                     let mut preview = if batch["settings"].s("format") == "tiller" {
                         imports::tiller_preview(&mut conn, &batch, &l).await?
@@ -544,7 +545,10 @@ pub async fn page(
                     );
                     context["preview"] = preview;
                 }
-                context["batch"] = actions::select(&batch, &["id", "imported_at", "settings"]);
+                context["batch"] = actions::select(
+                    &batch,
+                    &["id", "imported_at", "settings", "preview_expires_at"],
+                );
                 context["title"] = json!(if batch["imported_at"].is_null() {
                     "Review import"
                 } else {
@@ -558,6 +562,12 @@ pub async fn page(
                      ORDER BY imported_at DESC, id DESC LIMIT 10"
                 ).bind(user).fetch_all(&mut *conn).await?;
                 context["recent_imports"] = Value::Array(recent);
+                let pending: Vec<Value>=sqlx::query_scalar(
+                   "SELECT jsonb_build_object('id',id,'name',settings->>'source_filename','expires',preview_expires_at)
+                    FROM import_batches WHERE user_id=$1 AND imported_at IS NULL AND preview_expires_at>now()
+                    ORDER BY preview_expires_at DESC, id DESC LIMIT 10")
+                    .bind(user).fetch_all(&mut *conn).await?;
+                context["pending_imports"] = json!(pending);
             }
         }
         "bank_connections" => {
