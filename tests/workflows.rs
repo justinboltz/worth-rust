@@ -169,6 +169,33 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
             .bind(user)
             .fetch_one(&pool)
             .await?;
+    let choice_path = format!("/categories/{category}/expense_type");
+    a.save(&choice_path, &[("expense_type", "fixed")]).await;
+    let categories = a.get("/categories").await;
+    let choice = categories
+        .split_once("Expense type for Living")
+        .unwrap()
+        .1
+        .split_once("</select>")
+        .unwrap()
+        .0;
+    assert!(choice.contains(r#"<option value="fixed" selected>"#));
+    assert_eq!(
+        b.post(&choice_path, &[("expense_type", "variable")])
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    a.save(&choice_path, &[("expense_type", "automatic")]).await;
+    let categories = a.get("/categories").await;
+    let choice = categories
+        .split_once("Expense type for Living")
+        .unwrap()
+        .1
+        .split_once("</select>")
+        .unwrap()
+        .0;
+    assert!(!choice.contains("selected"));
     let (status, rejected_create, _) = b
         .post(
             "/transactions",

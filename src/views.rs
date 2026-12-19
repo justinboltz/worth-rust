@@ -63,6 +63,12 @@ pub async fn page(
             let mut v = c.clone();
             v["display_name"] = json!(l.category_name(c.id("id")));
             v["expense_type"] = json!(l.category_expense(c.id("id")));
+            v["expense_preference"] = json!(
+                l.expenses
+                    .iter()
+                    .find(|choice| choice.id("category_id") == c.id("id"))
+                    .map(|choice| choice.s("expense_type"))
+            );
             v
         })
         .collect::<Vec<_>>();

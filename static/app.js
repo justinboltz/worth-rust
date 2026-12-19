@@ -31,7 +31,12 @@ document.addEventListener('click', async (event) => {
       const response = await fetch(form.action, { method: 'POST', body: new URLSearchParams(data), headers: { Accept: 'application/json' } });
       if (!response.ok) throw new Error('Review the rule conditions and try again.');
       const result = await response.json(); out.replaceChildren();
-      const heading = document.createElement('p'); heading.textContent = `${result.matches} matches; ${result.protected_categories} manual category choices will be preserved.`; out.appendChild(heading);
+      const heading = document.createElement('p');
+      const count = result.protected_categories;
+      const matches = result.matches === 1 ? '1 match' : result.matches + ' matches';
+      const choices = count === 1 ? '1 manual category choice' : count + ' manual category choices';
+      heading.textContent = matches + '. ' + choices + ' will be preserved.';
+      out.appendChild(heading);
       const list = document.createElement('ul'); result.transactions.forEach(t => { const li = document.createElement('li'); li.textContent = `${t.date} · ${t.name} · ${t.amount} ${t.iso_currency_code}`; list.appendChild(li); }); out.appendChild(list);
     } catch (error) { out.textContent = error.message; } finally { preview.disabled = false; }
     return;
