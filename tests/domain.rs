@@ -276,6 +276,27 @@ fn budget_rollover_preserves_fractional_cents_and_overspending() {
 }
 
 #[test]
+fn budgets_ignore_spending_before_the_start_month() {
+    let l = Ledger {
+        transactions: vec![
+            json!({"category_id":1,"amount":"99.26","date":"2026-03-28","iso_currency_code":"USD"}),
+        ],
+        categories: vec![json!({"id":1,"name":"Food"})],
+        ..Default::default()
+    };
+    let b = json!({"category_id":1,"starts_on":"2026-04-01","currency":"USD","amount":"35","rollover":true});
+    let summary = l.budget_summary(&b, domain::date("2026-03-01").unwrap());
+    assert!(summary.flag("upcoming"));
+    assert_eq!(summary.dec("spent"), Decimal::ZERO);
+    assert_eq!(summary.dec("remaining"), Decimal::ZERO);
+    assert_eq!(
+        l.budget_summary(&b, domain::date("2026-05-01").unwrap())
+            .dec("available"),
+        Decimal::from(70)
+    );
+}
+
+#[test]
 fn transfer_and_card_payment_preserve_snapshot_totals() {
     let mut ledger = Ledger::default();
     for (id, kind, before, after) in [
@@ -311,6 +332,7 @@ fn net_worth_uses_latest_observations_and_separates_currencies() {
         snapshots: vec![
             json!({"account_id":1,"as_of_date":"2026-10-01","current_balance":"100","iso_currency_code":"USD"}),
             json!({"account_id":2,"as_of_date":"2026-11-01","current_balance":"500","iso_currency_code":"USD"}),
+            json!({"account_id":2,"as_of_date":"2026-11-02","current_balance":null,"iso_currency_code":"USD"}),
         ],
         ..Default::default()
     };
@@ -319,6 +341,7 @@ fn net_worth_uses_latest_observations_and_separates_currencies() {
         domain::date("2026-11-01").unwrap(),
         domain::date("2026-11-30").unwrap(),
     );
+    assert_eq!(points.len(), 1);
     assert_eq!(points[0].dec("value"), Decimal::from(400));
     assert_eq!(points[0].id("known_accounts"), 2);
     assert!(

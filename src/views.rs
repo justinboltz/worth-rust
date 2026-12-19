@@ -106,8 +106,13 @@ pub async fn page(
             context["report"] = report;
             context["currency"] = json!(currency);
             let mut totals = std::collections::BTreeMap::<String, Decimal>::new();
+            let mut missing = 0;
             for a in &l.accounts {
                 if a.flag("tracked") && !a.flag("net_worth_excluded") {
+                    if a["current_balance"].is_null() || a.s("iso_currency_code").is_empty() {
+                        missing += 1;
+                        continue;
+                    }
                     *totals
                         .entry(a.s("iso_currency_code").to_string())
                         .or_default() += domain::signed_balance(a, a.dec("current_balance"));
@@ -116,6 +121,7 @@ pub async fn page(
             for a in &l.assets {
                 *totals.entry(a.s("currency").to_string()).or_default() += a.dec("value")
             }
+            context["missing_balances"] = json!(missing);
             context["net_worth"]=json!(totals.into_iter().map(|(currency,amount)|json!({"currency":currency,"amount":amount.to_string()})).collect::<Vec<_>>());
             context["recent_transactions"] = json!(
                 l.search(&json!({}))?
@@ -452,7 +458,14 @@ pub async fn page(
                 .transactions
                 .retain(|t| t.flag("is_split") || filtered.contains(&t.id("id")));
             context["report"] = report_ledger.report(from, to, currency);
-            context["history"] = json!(l.net_worth(currency, from, to));
+            let mut history = l.net_worth_history(currency, from, to, true);
+            if history
+                .first()
+                .is_some_and(|point| point.day("date") < from)
+            {
+                context["last_observation"] = history.pop().unwrap();
+            }
+            context["history"] = Value::Array(history);
             context["currency"] = json!(currency);
             context["from"] = json!(from);
             context["to"] = json!(to);

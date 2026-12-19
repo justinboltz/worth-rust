@@ -323,6 +323,18 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
         &[("value", "260000"), ("valued_on", "2026-11-02")],
     )
     .await;
+    let quiet_month = a
+        .get("/trends?from=2026-12-01&to=2026-12-31&spending_view=cost_type")
+        .await;
+    assert!(quiet_month.contains("Last known net worth was $260,000.00 on 2026-11-02"));
+    assert!(quiet_month.contains("All accounts") && quiet_month.contains("Uncategorized"));
+    let early = a.get("/trends?from=2026-08-01&to=2026-08-31").await;
+    assert!(!early.contains("Last known net worth"));
+    assert!(
+        a.get("/budgets?month=2026-10")
+            .await
+            .contains("Starts 2026-11-01")
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM asset_valuations WHERE manual_asset_id=$1"

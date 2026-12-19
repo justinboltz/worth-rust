@@ -527,17 +527,19 @@ impl Ledger {
     }
     pub fn budget_summary(&self, b: &Value, month: NaiveDate) -> Value {
         let ids = self.subtree(b.id("category_id"));
+        let starts_on = b.day("starts_on");
         let mut prior = 0;
         let mut spent = 0;
         for t in &self.transactions {
-            if self.reportable(t)
+            if month >= starts_on
+                && self.reportable(t)
                 && ids.contains(&t.id("category_id"))
                 && t.s("iso_currency_code") == b.s("currency")
                 && t.dec("amount") > Decimal::ZERO
             {
                 if t.day("date") >= month && t.day("date") <= month_end(month) {
                     spent += ledger_units(t.dec("amount"))
-                } else if t.day("date") >= b.day("starts_on") && t.day("date") < month {
+                } else if t.day("date") >= starts_on && t.day("date") < month {
                     prior += ledger_units(t.dec("amount"))
                 }
             }
@@ -552,6 +554,7 @@ impl Ledger {
             spent,
         );
         let mut v = b.clone();
+        v["upcoming"] = json!(month < starts_on);
         v["category_name"] = json!(self.category_name(b.id("category_id")));
         v["spent"] = json!(units_text(spent));
         v["available"] = json!(units_text(available));
@@ -559,6 +562,16 @@ impl Ledger {
         v
     }
     pub fn net_worth(&self, currency: &str, from: NaiveDate, to: NaiveDate) -> Vec<Value> {
+        self.net_worth_history(currency, from, to, false)
+    }
+
+    pub(crate) fn net_worth_history(
+        &self,
+        currency: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+        show_prior: bool,
+    ) -> Vec<Value> {
         let accounts = self
             .accounts
             .iter()
@@ -580,6 +593,7 @@ impl Ledger {
             .iter()
             .filter(|s| {
                 accounts.contains_key(&s.id("account_id"))
+                    && !s["current_balance"].is_null()
                     && s.s("iso_currency_code") == currency
                     && s.day("as_of_date") <= to
             })
@@ -599,6 +613,17 @@ impl Ledger {
             .collect::<Vec<_>>();
         dates.sort();
         dates.dedup();
+        // Keep the actual observation date. A quiet period does not imply
+        // a zero balance or a new measurement at the end of the period.
+        if show_prior && dates.is_empty() {
+            let last = snapshots
+                .last()
+                .map(|s| s.day("as_of_date"))
+                .max(valuations.last().map(|v| v.day("valued_on")));
+            if let Some(last) = last.filter(|day| *day < from) {
+                dates.push(last);
+            }
+        }
         let (mut i, mut j) = (0, 0);
         let mut known = HashMap::new();
         let mut known_assets = HashMap::new();
@@ -606,12 +631,10 @@ impl Ledger {
         for day in dates {
             while i < snapshots.len() && snapshots[i].day("as_of_date") <= day {
                 let s = snapshots[i];
-                if !s["current_balance"].is_null() {
-                    known.insert(
-                        s.id("account_id"),
-                        signed_balance(accounts[&s.id("account_id")], s.dec("current_balance")),
-                    );
-                }
+                known.insert(
+                    s.id("account_id"),
+                    signed_balance(accounts[&s.id("account_id")], s.dec("current_balance")),
+                );
                 i += 1;
             }
             while j < valuations.len() && valuations[j].day("valued_on") <= day {
