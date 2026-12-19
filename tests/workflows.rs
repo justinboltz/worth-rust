@@ -657,6 +657,8 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(location, "/sign_in");
+    session_controls(&pool).await?;
+    passkey_workflow(&pool).await?;
     // This test only ever destroys the randomly named database it created above.
     drop(a);
     drop(b);
@@ -671,3 +673,266 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     Ok(())
 }
 use rust_decimal::Decimal;
+
+impl Browser {
+    fn fresh(app: &Router) -> Self {
+        Self {
+            app: app.clone(),
+            cookie: String::new(),
+            csrf: String::new(),
+        }
+    }
+    async fn api(&mut self, action: &str, mut params: Value, expected: StatusCode) -> Value {
+        params["authenticity_token"] = json!(self.csrf);
+        let (status, body, _) = self
+            .request(
+                "POST",
+                &format!("/api/passkeys/{action}"),
+                params.to_string(),
+                "application/json",
+            )
+            .await;
+        assert_eq!(status, expected, "{action}: {body}");
+        serde_json::from_str(&body).unwrap()
+    }
+    async fn denied(&mut self) {
+        let (status, _, target) = self.request("GET", "/", String::new(), "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(target, "/sign_in");
+    }
+}
+
+async fn passkey_workflow(pool: &PgPool) -> Result<()> {
+    use webauthn_authenticator_rs::{prelude::WebauthnAuthenticator, softpasskey::SoftPasskey};
+    let origin = url::Url::parse("https://localhost:3001")?;
+    let state = AppState::new(pool.clone(), [42; 32], true)?;
+    let app = web::router(state.clone().with_origin(origin.as_str())?);
+    let mut owner = Browser::fresh(&app);
+    let email = "passkeys@example.test";
+    let login = [("email", email), ("password", "correct-horse-battery")];
+    let current = json!({"current_password":login[1].1});
+    owner.signup(email).await;
+    let mut other_device = Browser::fresh(&app);
+    other_device.get("/sign_in").await;
+    assert_eq!(other_device.save("/sign_in", &login).await, "/");
+    assert!(
+        owner
+            .get("/password/edit")
+            .await
+            .contains("Enable with a passkey")
+    );
+    owner
+        .api(
+            "register/start",
+            json!({"current_password":"incorrect"}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    let mut device = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let options = owner
+        .api("register/start", current.clone(), StatusCode::OK)
+        .await;
+    assert_eq!(
+        options["publicKey"]["authenticatorSelection"]["userVerification"],
+        "required"
+    );
+    let credential = device
+        .do_registration(origin.clone(), serde_json::from_value(options)?)
+        .unwrap();
+    let reg = json!({"credential":credential});
+    owner
+        .api("register/finish", reg.clone(), StatusCode::OK)
+        .await;
+    assert!(owner.get("/password/edit").await.contains("Passkey 1"));
+    owner
+        .api("register/finish", reg, StatusCode::UNPROCESSABLE_ENTITY)
+        .await;
+    other_device.denied().await;
+    let first_id: i64 = sqlx::query_scalar("SELECT id FROM passkeys")
+        .fetch_one(pool)
+        .await?;
+    let mut remove = current.clone();
+    remove["id"] = json!(first_id);
+    owner
+        .api("remove", remove.clone(), StatusCode::CONFLICT)
+        .await;
+    sqlx::query(
+        "UPDATE web_sessions SET verified_at=now()-interval '6 minutes' WHERE token_hash=$1",
+    )
+    .bind(domain::hash(owner.cookie.split_once('=').unwrap().1))
+    .execute(pool)
+    .await?;
+    owner
+        .api("register/start", current.clone(), StatusCode::FORBIDDEN)
+        .await;
+    owner.save("/sign_out", &[]).await;
+
+    let mut unconfigured = Browser::fresh(&web::router(state));
+    unconfigured.get("/sign_in").await;
+    assert_eq!(
+        unconfigured.post("/sign_in", &login).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    unconfigured.denied().await;
+
+    owner.get("/sign_in").await;
+    assert_eq!(owner.save("/sign_in", &login).await, "/sign_in/passkey");
+    assert!(
+        owner
+            .get("/sign_in/passkey")
+            .await
+            .contains("Use a passkey")
+    );
+    owner.denied().await;
+    other_device.get("/sign_in").await;
+    other_device
+        .api("login/start", json!({}), StatusCode::UNPROCESSABLE_ENTITY)
+        .await;
+    let options = owner.api("login/start", json!({}), StatusCode::OK).await;
+    assert_eq!(options["publicKey"]["userVerification"], "required");
+    let assertion = device
+        .do_authentication(origin.clone(), serde_json::from_value(options)?)
+        .unwrap();
+    let proof = json!({"credential":assertion});
+    other_device
+        .api(
+            "login/finish",
+            proof.clone(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    let pending = owner.cookie.clone();
+    owner
+        .api("login/finish", proof.clone(), StatusCode::OK)
+        .await;
+    assert_ne!(pending, owner.cookie);
+    owner.get("/").await;
+    owner
+        .api("login/finish", proof, StatusCode::FORBIDDEN)
+        .await;
+
+    let options = owner
+        .api("register/start", current.clone(), StatusCode::OK)
+        .await;
+    let mut backup = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let credential = backup
+        .do_registration(origin.clone(), serde_json::from_value(options)?)
+        .unwrap();
+    owner
+        .api(
+            "register/finish",
+            json!({"credential":credential}),
+            StatusCode::OK,
+        )
+        .await;
+    assert!(owner.get("/password/edit").await.contains("Passkey 2"));
+    owner.api("remove", remove, StatusCode::OK).await;
+    owner.denied().await;
+    owner.get("/sign_in").await;
+    assert_eq!(owner.save("/sign_in", &login).await, "/sign_in/passkey");
+    owner.get("/sign_in/passkey").await;
+    let options = owner.api("login/start", json!({}), StatusCode::OK).await;
+    assert_eq!(
+        options["publicKey"]["allowCredentials"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let assertion = backup
+        .do_authentication(origin, serde_json::from_value(options)?)
+        .unwrap();
+    owner
+        .api(
+            "login/finish",
+            json!({"credential":assertion}),
+            StatusCode::OK,
+        )
+        .await;
+    owner.get("/").await;
+    owner
+        .save(
+            "/password",
+            &[
+                ("current_password", login[1].1),
+                ("password", "a new synthetic password"),
+                ("password_confirmation", "a new synthetic password"),
+            ],
+        )
+        .await;
+    owner.get("/password/edit").await;
+    owner
+        .api(
+            "register/start",
+            json!({"current_password":"a new synthetic password"}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    owner.save("/sign_out", &[]).await;
+    owner.get("/sign_in").await;
+    assert_eq!(
+        owner
+            .save(
+                "/sign_in",
+                &[("email", email), ("password", "a new synthetic password")]
+            )
+            .await,
+        "/sign_in/passkey"
+    );
+    owner.denied().await;
+    Ok(())
+}
+
+async fn session_controls(pool: &PgPool) -> Result<()> {
+    let state =
+        AppState::new(pool.clone(), [42; 32], true)?.with_origin("https://localhost:3001")?;
+    let app = web::router(state);
+    let mut browser = Browser::fresh(&app);
+    let response = app
+        .clone()
+        .oneshot(Request::get("/sign_in").body(Body::empty())?)
+        .await?;
+    let cookie = response.headers()["set-cookie"].to_str()?;
+    for flag in ["Secure", "HttpOnly", "SameSite=Lax", "Max-Age=86400"] {
+        assert!(cookie.contains(flag));
+    }
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    browser.signup("control@example.test").await;
+    for origin in ["http://localhost:3001", "https://other.example", "null"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/sign_out")
+                    .header("host", "localhost:3001")
+                    .header("origin", origin)
+                    .header("cookie", &browser.cookie)
+                    .header("x-csrf-token", &browser.csrf)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    browser.get("/").await;
+    sqlx::query(
+        "UPDATE web_sessions SET last_seen_at=now()-interval '61 minutes' WHERE token_hash=$1",
+    )
+    .bind(domain::hash(browser.cookie.split_once('=').unwrap().1))
+    .execute(pool)
+    .await?;
+    browser.denied().await;
+    browser.get("/sign_in").await;
+    let form = [("email", "CONTROL@example.test"), ("password", "incorrect")];
+    for _ in 0..10 {
+        let (status, html, _) = browser.post("/sign_in", &form).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!html.contains("value=\"incorrect\""));
+    }
+    let mut fresh = Browser::fresh(&app);
+    fresh.get("/sign_in").await;
+    assert_eq!(
+        fresh.post("/sign_in", &form).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    fresh.denied().await;
+    Ok(())
+}

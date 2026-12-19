@@ -1,3 +1,5 @@
+mod passkeys;
+mod passwords;
 use crate::{
     db,
     domain::{self, Record},
@@ -24,6 +26,7 @@ pub struct AppState {
     pub templates: Arc<Environment<'static>>,
     pub encryption_key: [u8; 32],
     pub secure_cookies: bool,
+    pub(crate) webauthn: Option<Arc<webauthn_rs::prelude::Webauthn>>,
     pub http: reqwest::Client,
     pub asset_root: std::path::PathBuf,
 }
@@ -51,11 +54,22 @@ impl AppState {
         let encryption_key: [u8; 32] = key
             .try_into()
             .map_err(|_| anyhow::anyhow!("WORTH_ENCRYPTION_KEY must decode to 32 bytes"))?;
-        Self::new(
+        let state = Self::new(
             pool,
             encryption_key,
-            std::env::var("COOKIE_SECURE").as_deref() == Ok("true"),
-        )
+            match std::env::var("COOKIE_SECURE").as_deref() {
+                Ok("true") => true,
+                Ok("false") => false,
+                Err(std::env::VarError::NotPresent) => std::env::var("BIND_ADDRESS")
+                    .is_ok_and(|s| !s.starts_with("127.0.0.1:") && !s.starts_with("[::1]:")),
+                _ => bail!("COOKIE_SECURE must be true or false"),
+            },
+        )?;
+        match std::env::var("WORTH_ORIGIN") {
+            Ok(origin) => state.with_origin(&origin),
+            Err(std::env::VarError::NotPresent) => Ok(state),
+            Err(error) => Err(error.into()),
+        }
     }
     pub fn new(pool: PgPool, encryption_key: [u8; 32], secure_cookies: bool) -> Result<Self> {
         let mut env = Environment::new();
@@ -104,6 +118,7 @@ impl AppState {
             asset_root,
             encryption_key,
             secure_cookies,
+            webauthn: None,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(40))
                 .build()?,
@@ -116,7 +131,7 @@ pub fn router(state: AppState) -> Router {
     .route("/icon.svg",get(||async{([(header::CONTENT_TYPE,"image/svg+xml")],include_str!("../static/icon.svg"))}))
     .route("/manifest.json",get(||async{axum::Json(json!({"name":"Worth","short_name":"Worth","start_url":"/","display":"standalone","theme_color":"#008d82","background_color":"#f4f7f6","icons":[{"src":"/icon.png","sizes":"512x512","type":"image/png"}]}))}))
     .route("/service-worker",get(||async{([(header::CONTENT_TYPE,"text/javascript")],"// Worth intentionally does not cache private financial pages.\n")}))
-    .fallback(dispatch).layer(DefaultBodyLimit::max(26*1024*1024)).layer(tower_http::trace::TraceLayer::new_for_http()).with_state(state)
+    .fallback(dispatch).layer(DefaultBodyLimit::max(26*1024*1024)).with_state(state)
 }
 pub struct Session {
     pub token: String,
@@ -216,7 +231,8 @@ async fn session(state: &AppState, cookie: &str) -> Result<Session> {
         .unwrap_or("");
     if token.len() == 64 {
         let row: Option<Value> = sqlx::query_scalar(
-            "SELECT to_jsonb(s) FROM web_sessions s WHERE token_hash=$1 AND expires_at>now()",
+            "UPDATE web_sessions s SET last_seen_at=now() WHERE token_hash=$1 AND expires_at>now()
+                AND last_seen_at>now()-interval '1 hour' RETURNING to_jsonb(s)",
         )
         .bind(domain::hash(token))
         .fetch_optional(&state.pool)
@@ -262,15 +278,20 @@ pub fn random_token() -> String {
         uuid::Uuid::new_v4().simple()
     )
 }
-async fn rotate(state: &AppState, session: &mut Session, user: Option<Value>) -> Result<()> {
+async fn rotate(
+    state: &AppState,
+    session: &mut Session,
+    user: Option<Value>,
+    verified: bool,
+) -> Result<()> {
     let token = random_token();
     let csrf = random_token();
     let mut tx = state.pool.begin().await?;
-    sqlx::query("DELETE FROM web_sessions WHERE token_hash=$1")
+    sqlx::query("DELETE FROM web_sessions WHERE token_hash=$1 RETURNING token_hash")
         .bind(domain::hash(&session.token))
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO web_sessions(token_hash,csrf_token,user_id,user_session_token) VALUES($1,$2,$3,$4)").bind(domain::hash(&token)).bind(&csrf).bind(user.as_ref().map(|u|u.id("id"))).bind(user.as_ref().map(|u|u.s("session_token"))).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO web_sessions(token_hash,csrf_token,user_id,user_session_token,verified_at) VALUES($1,$2,$3,$4,CASE WHEN $5 THEN now() END)").bind(domain::hash(&token)).bind(&csrf).bind(user.as_ref().map(|u|u.id("id"))).bind(user.as_ref().map(|u|u.s("session_token"))).bind(verified).execute(&mut *tx).await?;
     tx.commit().await?;
     session.token = token;
     session.csrf = csrf;
@@ -308,6 +329,25 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let is_get = matches!(method, axum::http::Method::GET | axum::http::Method::HEAD);
+    if !is_get {
+        let expected = match &state.webauthn {
+            Some(auth) => auth.get_allowed_origins()[0].origin().ascii_serialization(),
+            None => format!(
+                "{}://{host}",
+                if state.secure_cookies {
+                    "https"
+                } else {
+                    "http"
+                }
+            ),
+        };
+        if origin.as_ref().is_some_and(|source| source != &expected)
+            || expected.split_once("://").map(|(_, h)| h) != Some(host.as_str())
+        {
+            return (StatusCode::FORBIDDEN, "Request origin does not match Worth").into_response();
+        }
+    }
     let mut session = match session(&state, &cookie).await {
         Ok(s) => s,
         Err(_) => {
@@ -322,13 +362,19 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
         Ok(v) => v,
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid request or upload").into_response(),
     };
-    let is_get = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
     let effective_method = if input.params.s("_method").is_empty() {
         method.as_str().to_string()
     } else {
         input.params.s("_method").to_uppercase()
     };
-    let recovery_params = input.params.clone();
+    let recovery_params = if ["/sign_in", "/sign_up", "/sign_out", "/password"]
+        .contains(&path.as_str())
+        || path.starts_with("/api/")
+    {
+        json!({"email":input.params.s("email")})
+    } else {
+        input.params.clone()
+    };
     let result: Result<Response> = async {
         if !is_get {
             let supplied = if !header_csrf.is_empty() {
@@ -343,24 +389,18 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
                 )
                     .into_response());
             }
-            if let Some(origin) = origin {
-                let u = url::Url::parse(&origin)?;
-                let authority = match u.port() {
-                    Some(port) => format!("{}:{port}", u.host_str().unwrap_or("")),
-                    None => u.host_str().unwrap_or("").to_string(),
-                };
-                if authority != host {
-                    return Ok(
-                        (StatusCode::FORBIDDEN, "Request origin does not match Worth")
-                            .into_response(),
-                    );
-                }
+        }
+        if path.starts_with("/api/passkeys/") {
+            if method != axum::http::Method::POST {
+                return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
             }
+            return Ok(passkeys::handle(&state, &mut session, &path, &input.params).await);
         }
         if ["/sign_in", "/sign_up", "/sign_out"].contains(&path.as_str()) && !is_get {
             return authenticate(&state, &mut session, &path, &input.params).await;
         }
-        if session.user.is_none() && !(["/sign_in", "/sign_up"].contains(&path.as_str()) && is_get)
+        if session.user.is_none()
+            && !(["/sign_in", "/sign_up", "/sign_in/passkey"].contains(&path.as_str()) && is_get)
         {
             if path.starts_with("/api/") {
                 return Ok((
@@ -397,7 +437,7 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
             } else {
                 error.to_string()
             };
-            tracing::warn!(path=%path,"Request validation or operation failed");
+            tracing::warn!("Request validation or operation failed");
             if path.starts_with("/api/") {
                 (
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -433,7 +473,7 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
         }
     };
     let cookie = format!(
-        "_worth_rust_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600{}",
+        "_worth_rust_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400{}",
         session.token,
         if state.secure_cookies { "; Secure" } else { "" }
     );
@@ -448,10 +488,22 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
         .insert("x-content-type-options", "nosniff".parse().unwrap());
     response
         .headers_mut()
-        .insert("referrer-policy", "same-origin".parse().unwrap());
+        .insert("referrer-policy", "no-referrer".parse().unwrap());
     response
         .headers_mut()
         .insert("x-frame-options", "DENY".parse().unwrap());
+    response.headers_mut().insert(
+        "content-security-policy",
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
+            .parse()
+            .unwrap(),
+    );
+    response.headers_mut().insert(
+        "permissions-policy",
+        "publickey-credentials-create=(self), publickey-credentials-get=(self)"
+            .parse()
+            .unwrap(),
+    );
     response
 }
 pub fn escape(s: &str) -> String {
@@ -475,25 +527,23 @@ async fn authenticate(
     p: &Value,
 ) -> Result<Response> {
     if path == "/sign_out" {
-        rotate(state, session, None).await?;
+        rotate(state, session, None, false).await?;
         return Ok(Redirect::to("/sign_in").into_response());
     }
     let fields = if p["user"].is_object() { &p["user"] } else { p };
     let email = fields.s("email").trim().to_lowercase();
+    if email.len() > 254 {
+        bail!("Enter a valid email address")
+    }
     let password = fields.s("password").to_string();
+    if !passwords::allowed(state, session, &email).await? {
+        return Ok(passwords::limited());
+    }
     let user = if path == "/sign_up" {
-        if !email.contains('@') || email.len() > 254 {
+        if !email.contains('@') {
             bail!("Enter a valid email address")
         }
-        if password.len() < 8 || password.len() > 72 {
-            bail!("Password must be between 8 and 72 bytes")
-        }
-        if password != fields.s("password_confirmation") {
-            bail!("Passwords do not match")
-        }
-        let digest =
-            tokio::task::spawn_blocking(move || bcrypt::hash(password, bcrypt::DEFAULT_COST))
-                .await??;
+        let digest = passwords::digest(password, fields.s("password_confirmation")).await?;
         sqlx::query_scalar::<_,Value>("INSERT INTO users(email,password_digest,session_token) VALUES($1,$2,$3) RETURNING to_jsonb(users)").bind(email).bind(digest).bind(random_token()).fetch_one(&state.pool).await?
     } else {
         let user: Option<Value> =
@@ -503,19 +553,18 @@ async fn authenticate(
                 .await?;
         let digest = user
             .as_ref()
-            .map(|u| u.s("password_digest").to_string())
-            .unwrap_or_else(|| {
-                "$2b$12$Nn8wXhJMhu5W3nfQLKBBjuOvFUUKjEi9hCJYJ/c4qsp9X3VRmOlP2".into()
-            });
-        let valid =
-            tokio::task::spawn_blocking(move || bcrypt::verify(password, &digest).unwrap_or(false))
-                .await?;
-        if !valid || user.is_none() {
+            .map(|u| u.s("password_digest"))
+            .unwrap_or_default();
+        if !passwords::verify(&password, digest).await? || user.is_none() {
             bail!("Email or password is incorrect")
         }
         user.unwrap()
     };
-    rotate(state, session, Some(user)).await?;
+    if passkeys::begin_login(state, session, &user).await? {
+        return Ok(Redirect::to("/sign_in/passkey").into_response());
+    }
+    passwords::clear(state, user.s("email")).await?;
+    rotate(state, session, Some(user), false).await?;
     Ok(Redirect::to("/").into_response())
 }
 pub async fn change_password(
@@ -525,21 +574,20 @@ pub async fn change_password(
 ) -> Result<Response> {
     let user = session.user.as_ref().unwrap();
     let fields = if p["user"].is_object() { &p["user"] } else { p };
-    let current = fields.s("current_password").to_string();
-    let digest = user.s("password_digest").to_string();
-    if !tokio::task::spawn_blocking(move || bcrypt::verify(current, &digest).unwrap_or(false))
-        .await?
-    {
+    if !passwords::allowed(state, session, user.s("email")).await? {
+        return Ok(passwords::limited());
+    }
+    if !passwords::verify(fields.s("current_password"), user.s("password_digest")).await? {
         bail!("Current password is incorrect")
     }
-    let password = fields.s("password").to_string();
-    if password.len() < 8 || password.len() > 72 || password != fields.s("password_confirmation") {
-        bail!("Use matching passwords between 8 and 72 bytes")
-    }
-    let digest =
-        tokio::task::spawn_blocking(move || bcrypt::hash(password, bcrypt::DEFAULT_COST)).await??;
-    let user=sqlx::query_scalar("UPDATE users SET password_digest=$1,session_token=$2,updated_at=now() WHERE id=$3 RETURNING to_jsonb(users)").bind(digest).bind(random_token()).bind(user.id("id")).fetch_one(&state.pool).await?;
-    rotate(state, session, Some(user)).await?;
+    let digest = passwords::digest(
+        fields.s("password").to_string(),
+        fields.s("password_confirmation"),
+    )
+    .await?;
+    let user:Value=sqlx::query_scalar("UPDATE users SET password_digest=$1,session_token=$2,updated_at=now() WHERE id=$3 AND session_token=$4 RETURNING to_jsonb(users)").bind(digest).bind(random_token()).bind(user.id("id")).bind(user.s("session_token")).fetch_one(&state.pool).await?;
+    passwords::clear(state, user.s("email")).await?;
+    rotate(state, session, Some(user), false).await?;
     Ok(redirect(
         "/",
         "Password changed; other sessions have been signed out.",

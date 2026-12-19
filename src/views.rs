@@ -86,9 +86,19 @@ pub async fn page(
         "sign_in" | "sign_up" | "password" => {
             context["screen"] = json!("auth");
             context["auth_kind"] = json!(section);
+            if path == "/sign_in/passkey" {
+                context["auth_kind"] = json!("passkey");
+            } else if section == "password" && user != 0 {
+                context["passkeys_enabled"] = json!(state.webauthn.is_some());
+                let keys: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'added',created_at::date,'used',last_used_at::date)
+                    FROM passkeys WHERE user_id=$1 ORDER BY id")
+                    .bind(user).fetch_all(&mut *conn).await?;
+                context["passkeys"] = json!(keys);
+            }
             context["title"] = json!(match section {
                 "sign_up" => "Create an account",
-                "password" => "Change password",
+                "password" => "Account security",
+                _ if path == "/sign_in/passkey" => "Verify your sign-in",
                 _ => "Sign in",
             });
         }

@@ -19,6 +19,8 @@ chrono = { version = "0.4", features = ["serde"] }
 rust_decimal = { version = "1", features = ["serde-with-str"] }
 minijinja = { version = "2", features = ["loader", "json"] }
 bcrypt = "0.17"
+argon2 = "0.6"
+webauthn-rs = { version = "0.5.5", default-features = false, features = ["danger-allow-state-serialisation"] }
 rand = "0.9"
 sha2 = "0.10"
 aes-gcm = "0.10"
@@ -35,6 +37,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+webauthn-authenticator-rs = { version = "0.5.5", features = ["softpasskey"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

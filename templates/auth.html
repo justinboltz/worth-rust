@@ -1,1 +1,56 @@
-<section class="auth-card card"><p class="eyebrow">YOUR FINANCES, IN ONE PLACE</p><h1>{{ title }}</h1><p class="muted">{% if auth_kind=='sign_up' %}Start making sense of your money.{% elif auth_kind=='password' %}Changing your password signs out your other sessions.{% else %}Welcome back to Worth.{% endif %}</p><form method="post" action="{% if auth_kind=='password' %}/password{% else %}/{{ auth_kind }}{% endif %}">{{ m.token() }}{% if auth_kind!='password' %}{{ m.field('email','Email',draft.email or '','email',true) }}{% else %}{{ m.field('current_password','Current password','','password',true) }}{% endif %}{{ m.field('password','Password','','password',true) }}{% if auth_kind!='sign_in' %}{{ m.field('password_confirmation','Confirm password','','password',true) }}<p class="small muted">Use at least 8 characters.</p>{% endif %}<button class="button-primary">{{ title }}</button></form>{% if auth_kind=='sign_in' %}<p>New to Worth? <a href="/sign_up">Create an account</a></p>{% elif auth_kind=='sign_up' %}<p>Already have an account? <a href="/sign_in">Sign in</a></p>{% endif %}</section>
+<section class="auth-card card">
+  <p class="eyebrow">WORTH</p>
+  <h1>{{ title }}</h1>
+  {% if auth_kind=='passkey' %}
+    <p>Use your passkey to finish signing in. Your device may ask for a fingerprint, face scan or PIN.</p>
+    <div data-passkey-panel>
+      <button type="button" class="button-primary" data-passkey="login">Use a passkey</button>
+      <p role="status"></p>
+      <noscript>Enable JavaScript to verify your passkey.</noscript>
+    </div>
+    <form action="/sign_out" method="post" data-turbo="false">{{ m.token() }}<button class="button-secondary">Cancel sign-in</button></form>
+  {% else %}
+    {% if auth_kind=='password' %}
+      <div data-passkey-panel>
+        <h2>Two-step sign-in</h2>
+        {% if passkeys %}<p>Your password and a passkey are required each time you sign in.</p>{% endif %}
+        {% if passkeys_enabled %}
+          <p>Your device verifies you using a fingerprint, face scan, PIN or compatible security key. Worth never receives your biometric data.</p>
+          <p><strong>Keep a backup passkey.</strong> If you lose access to all your passkeys, you will be locked out. There is no password-only recovery.</p>
+          {% if passkeys %}<p>Make changes within five minutes of passkey verification. Removing a passkey signs you out everywhere.</p>{% endif %}
+          <label class="field"><span>Current password for passkey changes</span><input type="password" autocomplete="current-password" data-passkey-password></label>
+          <button type="button" class="button-primary" data-passkey="register">{% if passkeys %}Add another passkey{% else %}Enable with a passkey{% endif %}</button>
+          {% for key in passkeys %}
+            <p><strong>Passkey {{ loop.index }}</strong> · Added {{ key.added }}<br>Last used {{ key.used or 'never' }}</p>
+            {% if passkeys|length>1 %}<button type="button" data-passkey="remove" data-id="{{ key.id }}" class="button-secondary">Remove passkey {{ loop.index }}</button>{% endif %}
+          {% endfor %}
+          <p role="status"></p>
+          <noscript>Enable JavaScript to manage your passkeys.</noscript>
+        {% else %}
+          <p>Passkey setup is unavailable. The operator needs to configure Worth’s sign-in address.</p>
+        {% endif %}
+      </div>
+      <hr>
+      <h2>Change password</h2>
+      <p class="muted">Changing your password signs out your other sessions.</p>
+    {% else %}
+      <p class="muted">{% if auth_kind=='sign_up' %}Start making sense of your money.{% else %}Welcome back to Worth.{% endif %}</p>
+    {% endif %}
+    <form method="post" action="/{{ auth_kind }}" data-turbo="false">
+      {{ m.token() }}
+      {% if auth_kind!='password' %}
+        <label class="field"><span>Email</span><input type="email" autocomplete="username" name="email" value="{{ draft.email or '' }}" required></label>
+      {% else %}
+        <label class="field"><span>Current password</span><input type="password" name="current_password" autocomplete="current-password" required></label>
+      {% endif %}
+      <label class="field"><span>{% if auth_kind=='password' %}New password{% else %}Password{% endif %}</span><input type="password" name="password" required {% if auth_kind=='sign_in' %}autocomplete="current-password"{% else %}autocomplete="new-password" minlength="15"{% endif %}></label>
+      {% if auth_kind!='sign_in' %}
+        <label class="field"><span>Confirm password</span><input type="password" name="password_confirmation" autocomplete="new-password" required></label>
+        <p class="small muted">Use 15 to 256 characters.</p>
+      {% endif %}
+      <button class="button-primary">{% if auth_kind=='password' %}Change password{% else %}{{ title }}{% endif %}</button>
+    </form>
+    {% if auth_kind=='sign_in' %}<p>New to Worth? <a href="/sign_up">Create an account</a></p>
+    {% elif auth_kind=='sign_up' %}<p>Already have an account? <a href="/sign_in">Sign in</a></p>{% endif %}
+  {% endif %}
+</section>
