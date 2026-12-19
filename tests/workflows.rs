@@ -533,6 +533,42 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     .await?;
     assert_eq!(coffee.id("category_id"), category);
     assert_eq!(coffee.s("tags"), "coffee");
+    let coffee_id = coffee.id("id").to_string();
+    let linked = a
+        .get(&format!(
+            "/recurring/new?transaction_id={coffee_id}&frequency=monthly"
+        ))
+        .await;
+    assert!(linked.contains("From linked transactions") && !linked.contains(r#"name="direction""#));
+    a.save(
+        "/recurring",
+        &[
+            ("transaction_id", &coffee_id),
+            ("name", "Weekly coffee"),
+            ("amount", "5.25"),
+            ("next_on", "2026-12-01"),
+            ("frequency", "weekly"),
+        ],
+    )
+    .await;
+    let linked_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM recurring_items WHERE user_id=$1 AND name='Weekly coffee'",
+    )
+    .bind(user)
+    .fetch_one(&pool)
+    .await?;
+    let linked = a.get(&format!("/recurring/{linked_id}/edit")).await;
+    assert!(linked.contains("From linked transactions") && !linked.contains(r#"name="currency""#));
+    let (status, error, _) = a
+        .post(
+            &format!("/recurring/{linked_id}"),
+            &[("currency", "EUR"), ("direction", "income")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(error.contains("come from the linked transactions"));
+    a.save(&format!("/recurring/{linked_id}"), &[("status", "paused")])
+        .await;
     // CSV previews are committed atomically, with reimports skipped.
     let mut conn = pool.acquire().await?;
     let batch = db::save(

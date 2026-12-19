@@ -978,7 +978,11 @@ async fn recurring(
     ))?;
     if !item.s("merchant_key").is_empty() {
         for k in ["currency", "direction", "account_id"] {
-            attrs.as_object_mut().unwrap().remove(k);
+            if let Some(value) = attrs.as_object_mut().unwrap().remove(k)
+                && value != item[k]
+            {
+                bail!("Currency, direction and account come from the linked transactions")
+            }
         }
     }
     merge(&mut item, attrs);

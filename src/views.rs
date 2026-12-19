@@ -415,17 +415,24 @@ pub async fn page(
             context["form_action"] = json!("/recurring");
             if let Some(id) = id {
                 let draft = db::owned(&mut conn, "recurring_items", user, id).await?;
-                context["linked_history"] = json!(
-                    l.transactions
-                        .iter()
-                        .filter(|t| !draft.s("merchant_key").is_empty()
+                let mut history = l
+                    .transactions
+                    .iter()
+                    .filter(|t| {
+                        !draft.s("merchant_key").is_empty()
+                            && t.day("date") <= domain::today()
                             && domain::merchant_key(t).as_deref() == Some(draft.s("merchant_key"))
                             && t.s("iso_currency_code") == draft.s("currency")
                             && t.id("account_id") == draft.id("account_id")
                             && (t.id("account_id") != 0
                                 || t.s("source_account_name") == draft.s("source_account_name"))
-                            && l.reportable(t))
-                        .rev()
+                            && l.reportable(t)
+                    })
+                    .collect::<Vec<_>>();
+                history.sort_unstable_by_key(|t| std::cmp::Reverse((t.day("date"), t.id("id"))));
+                context["linked_history"] = json!(
+                    history
+                        .into_iter()
                         .take(6)
                         .map(|t| l.decorated(t))
                         .collect::<Vec<_>>()
@@ -443,7 +450,7 @@ pub async fn page(
                 } else {
                     "monthly"
                 };
-                let mut draft = json!({"name":if t.s("merchant_name").is_empty(){t.s("name")}else{t.s("merchant_name")},"amount":t.dec("amount").abs().to_string(),"currency":t.s("iso_currency_code"),"direction":if t.dec("amount")<Decimal::ZERO{"income"}else{"expense"},"frequency":frequency,"next_on":t.s("date"),"month_end":t.day("date")==domain::month_end(t.day("date")),"status":"active","account_id":t["account_id"],"merchant_key":domain::merchant_key(t)});
+                let mut draft = json!({"name":if t.s("merchant_name").is_empty(){t.s("name")}else{t.s("merchant_name")},"amount":t.dec("amount").abs().to_string(),"currency":t.s("iso_currency_code"),"direction":if t.dec("amount")<Decimal::ZERO{"income"}else{"expense"},"frequency":frequency,"next_on":t.s("date"),"month_end":t.day("date")==domain::month_end(t.day("date")),"status":"active","account_id":t["account_id"],"source_account_name":t["source_account_name"],"merchant_key":domain::merchant_key(t)});
                 let from = domain::today().max(t.day("date") + Duration::days(1));
                 let dates = domain::occurrences(&draft, from, from + Duration::days(400));
                 if let Some(next) = dates.first() {
@@ -451,6 +458,14 @@ pub async fn page(
                 }
                 context["draft"] = draft;
                 context["transaction_id"] = json!(p.id("transaction_id"));
+            }
+            let draft = &context["draft"];
+            if !draft.s("merchant_key").is_empty() {
+                let account = l
+                    .account(draft.id("account_id"))
+                    .map(|a| a.s("name"))
+                    .unwrap_or(draft.s("source_account_name"));
+                context["linked_source"] = json!({"account":account,"direction":draft.s("direction"),"currency":draft.s("currency")});
             }
         }
         "trends" => {
