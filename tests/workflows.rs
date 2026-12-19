@@ -610,6 +610,14 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     );
     let export = b.get("/transactions.csv").await;
     assert!(!export.contains("Coffee shop"));
+    for name in ["Mint draft", "", "Mint"] {
+        a.save(&import_path, &[("preview", "1"), ("profile_name", name)])
+            .await;
+        let form = a.get(&import_path).await;
+        assert!(form.contains(&format!(
+            r#"name="profile_name" type="text" value="{name}""#
+        )));
+    }
     a.save(
         &format!("/imports/{}", batch.id("id")),
         &[
@@ -621,6 +629,12 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     .await;
     let mut conn = pool.acquire().await?;
     let l = Ledger::load(&mut conn, user).await?;
+    let profiles = db::rows(&mut conn, "import_profiles", user).await?;
+    let mint = profiles
+        .iter()
+        .find(|profile| profile.s("name") == "Mint")
+        .unwrap();
+    assert!(mint["settings"].get("profile_name").is_none());
     let preview = imports::csv_preview(
         &json!({"csv_text":include_str!("fixtures/mint.csv"),"settings":{"currency":"USD"}}),
         &l,

@@ -1511,10 +1511,17 @@ pub async fn handle(state: &AppState, user: i64, path: &str, input: Input) -> Re
                 batch["settings"][k] = v.clone()
             }
         } else {
+            // A draft name belongs only to this preview. A later upload using the
+            // saved mapping must not default to overwriting that profile.
+            if let Some(settings) = batch["settings"].as_object_mut() {
+                settings.remove("profile_name");
+            }
             batch["settings"]["result"] = commit_csv(&mut tx, &batch, &l, p).await?;
         }
         batch["csv_text"] = json!("Imported (source file cleared)");
         batch["imported_at"] = json!(chrono::Utc::now().naive_utc());
+    } else if !tiller && p["profile_name"].is_string() {
+        batch["settings"]["profile_name"] = p["profile_name"].clone();
     }
     db::save(&mut tx, "import_batches", user, Some(id), batch).await?;
     tx.commit().await?;
