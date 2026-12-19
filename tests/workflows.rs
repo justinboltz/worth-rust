@@ -1219,13 +1219,53 @@ async fn passkey_workflow(pool: &PgPool) -> Result<()> {
 async fn session_controls(pool: &PgPool) -> Result<()> {
     let state =
         AppState::new(pool.clone(), [42; 32], true)?.with_origin("https://localhost:3001")?;
+    let mut private = state.clone();
+    private.allow_signup = false;
+    let private = web::router(private);
+    let mut blocked = Browser::fresh(&private);
+    assert!(!blocked.get("/sign_in").await.contains("Create an account"));
+    assert_eq!(
+        blocked
+            .request("GET", "/sign_up", String::new(), "")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(blocked.post("/sign_up", &[]).await.0, StatusCode::NOT_FOUND);
+    for path in ["/up", "/ready"] {
+        let response = private
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("set-cookie"));
+    }
+    let wrong = private
+        .oneshot(
+            Request::get("/sign_in")
+                .header("host", "other.test")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+    assert!(!wrong.headers().contains_key("set-cookie"));
+    assert_eq!(wrong.headers()["cache-control"], "no-store");
+    assert_eq!(
+        wrong.headers()["strict-transport-security"],
+        "max-age=31536000"
+    );
     let app = web::router(state);
     let mut browser = Browser::fresh(&app);
     let response = app
         .clone()
-        .oneshot(Request::get("/sign_in").body(Body::empty())?)
+        .oneshot(
+            Request::get("/sign_in")
+                .header("host", "localhost:3001")
+                .body(Body::empty())?,
+        )
         .await?;
     let cookie = response.headers()["set-cookie"].to_str()?;
+    assert!(cookie.starts_with("__Host-worth_session="));
     for flag in ["Secure", "HttpOnly", "SameSite=Lax", "Max-Age=86400"] {
         assert!(cookie.contains(flag));
     }

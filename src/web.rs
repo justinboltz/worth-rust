@@ -1,3 +1,4 @@
+mod config;
 mod passkeys;
 mod passwords;
 use crate::{
@@ -26,51 +27,12 @@ pub struct AppState {
     pub templates: Arc<Environment<'static>>,
     pub encryption_key: [u8; 32],
     pub secure_cookies: bool,
+    pub allow_signup: bool,
     pub(crate) webauthn: Option<Arc<webauthn_rs::prelude::Webauthn>>,
     pub http: reqwest::Client,
     pub asset_root: std::path::PathBuf,
 }
 impl AppState {
-    pub async fn from_env() -> Result<Self> {
-        let url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://localhost/worth_rust_development".into());
-        let options: url::Url = url.parse()?;
-        let name = options.path().trim_start_matches('/');
-        if !name.starts_with("worth_rust_") {
-            bail!(
-                "DATABASE_URL must use a separate worth_rust_* database. Never point Rust at the Rails database."
-            )
-        }
-        let pool = PgPoolOptions::new()
-            .max_connections(10)
-            .connect(&url)
-            .await?;
-        db::initialize(&pool).await?;
-        let key = STANDARD.decode(std::env::var("WORTH_ENCRYPTION_KEY").map_err(|_| {
-            anyhow::anyhow!(
-                "Set WORTH_ENCRYPTION_KEY to a base64-encoded 32-byte key; see bin/setup"
-            )
-        })?)?;
-        let encryption_key: [u8; 32] = key
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("WORTH_ENCRYPTION_KEY must decode to 32 bytes"))?;
-        let state = Self::new(
-            pool,
-            encryption_key,
-            match std::env::var("COOKIE_SECURE").as_deref() {
-                Ok("true") => true,
-                Ok("false") => false,
-                Err(std::env::VarError::NotPresent) => std::env::var("BIND_ADDRESS")
-                    .is_ok_and(|s| !s.starts_with("127.0.0.1:") && !s.starts_with("[::1]:")),
-                _ => bail!("COOKIE_SECURE must be true or false"),
-            },
-        )?;
-        match std::env::var("WORTH_ORIGIN") {
-            Ok(origin) => state.with_origin(&origin),
-            Err(std::env::VarError::NotPresent) => Ok(state),
-            Err(error) => Err(error.into()),
-        }
-    }
     pub fn new(pool: PgPool, encryption_key: [u8; 32], secure_cookies: bool) -> Result<Self> {
         let mut env = Environment::new();
         let asset_root = std::env::var_os("WORTH_ASSET_ROOT")
@@ -135,6 +97,7 @@ impl AppState {
             asset_root,
             encryption_key,
             secure_cookies,
+            allow_signup: true,
             webauthn: None,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(40))
@@ -143,12 +106,83 @@ impl AppState {
     }
 }
 pub fn router(state: AppState) -> Router {
-    Router::new().route("/up",get(||async{"OK"})).nest_service("/assets",tower_http::services::ServeDir::new(state.asset_root.join("static")))
+    Router::new().route("/up",get(||async{"OK"})).route("/ready",get(ready)).nest_service("/assets",tower_http::services::ServeDir::new(state.asset_root.join("static")))
     .route("/icon.png",get(||async{([(header::CONTENT_TYPE,"image/png")],include_bytes!("../static/icon.png").as_slice())}))
     .route("/icon.svg",get(||async{([(header::CONTENT_TYPE,"image/svg+xml")],include_str!("../static/icon.svg"))}))
     .route("/manifest.json",get(||async{axum::Json(json!({"name":"Worth","short_name":"Worth","start_url":"/","display":"standalone","theme_color":"#008d82","background_color":"#f4f7f6","icons":[{"src":"/icon.png","sizes":"512x512","type":"image/png"}]}))}))
     .route("/service-worker",get(||async{([(header::CONTENT_TYPE,"text/javascript")],"// Worth intentionally does not cache private financial pages.\n")}))
-    .fallback(dispatch).layer(DefaultBodyLimit::max(26*1024*1024)).with_state(state)
+    .fallback(dispatch).layer(DefaultBodyLimit::max(26*1024*1024)).layer(axum::middleware::from_fn_with_state(state.clone(), protect)).with_state(state)
+}
+
+// Keep liveness independent of downstream outages. Readiness checks the app's
+// own pool and schema without creating a session or disclosing a DB error.
+async fn ready(State(state): State<AppState>) -> StatusCode {
+    let check = sqlx::query("SELECT token_hash FROM web_sessions LIMIT 0").execute(&state.pool);
+    match tokio::time::timeout(std::time::Duration::from_secs(2), check).await {
+        Ok(Ok(_)) => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn protect(
+    State(state): State<AppState>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let host_ok = state.webauthn.as_ref().is_none_or(|auth| {
+        let origin = auth.get_allowed_origins()[0].origin().ascii_serialization();
+        let expected = origin.split_once("://").unwrap().1;
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| req.uri().authority().map(|h| h.as_str()));
+        host.is_some_and(|h| h.eq_ignore_ascii_case(expected))
+    });
+    let mut response = if host_ok || matches!(req.uri().path(), "/up" | "/ready") {
+        next.run(req).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    };
+    if state.secure_cookies {
+        response.headers_mut().insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            "max-age=31536000".parse().unwrap(),
+        );
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+        .headers_mut()
+        .insert("x-content-type-options", "nosniff".parse().unwrap());
+    // A no-referrer policy suppresses Origin on native form submissions.
+    response
+        .headers_mut()
+        .insert("referrer-policy", "same-origin".parse().unwrap());
+    response
+        .headers_mut()
+        .insert("x-frame-options", "DENY".parse().unwrap());
+    response.headers_mut().insert(
+        "content-security-policy",
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'; script-src 'self' https://cdn.plaid.com"
+            .parse()
+            .unwrap(),
+    );
+    response.headers_mut().insert(
+        "permissions-policy",
+        "publickey-credentials-create=(self), publickey-credentials-get=(self)"
+            .parse()
+            .unwrap(),
+    );
+    response
+}
+fn cookie_name(state: &AppState) -> &'static str {
+    if state.secure_cookies {
+        "__Host-worth_session"
+    } else {
+        "_worth_rust_session"
+    }
 }
 pub struct Session {
     pub token: String,
@@ -278,7 +312,7 @@ async fn session(state: &AppState, cookie: &str) -> Result<Session> {
     let token = cookie
         .split(';')
         .filter_map(|s| s.trim().split_once('='))
-        .find(|(k, _)| *k == "_worth_rust_session")
+        .find(|(k, _)| *k == cookie_name(state))
         .map(|(_, v)| v)
         .unwrap_or("");
     if token.len() == 64 {
@@ -358,6 +392,9 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     } else {
         path
     };
+    if !state.allow_signup && path.split('/').nth(1) == Some("sign_up") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let cookie = req
         .headers()
         .get(header::COOKIE)
@@ -370,11 +407,7 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let origins = req.headers().get_all(header::ORIGIN);
     let host = req
         .headers()
         .get(header::HOST)
@@ -394,8 +427,11 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
                 }
             ),
         };
-        if origin.as_ref().is_some_and(|source| source != &expected)
-            || expected.split_once("://").map(|(_, h)| h) != Some(host.as_str())
+        if origins
+            .iter()
+            .any(|source| source.as_bytes() != expected.as_bytes())
+            || origins.iter().count() > 1
+            || host.is_empty()
         {
             return (StatusCode::FORBIDDEN, "Request origin does not match Worth").into_response();
         }
@@ -501,7 +537,7 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
                     .into_response()
             } else {
                 let body = format!(
-                    "<!doctype html><html lang=\"en\"><head><title>Review your changes · Worth</title><link rel=\"stylesheet\" href=\"/assets/application.css\"><link rel=\"stylesheet\" href=\"/assets/worth.css\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body><main class=\"error-page\"><a class=\"wordmark\" href=\"/\">worth</a><h1>Review your changes</h1><p role=\"alert\">{}</p><p>Use Back to return to your form with your entries, then correct the fields and submit again.</p><button onclick=\"history.back()\">Back to form</button></main></body></html>",
+                    "<!doctype html><html lang=\"en\"><head><title>Review your changes · Worth</title><link rel=\"stylesheet\" href=\"/assets/application.css\"><link rel=\"stylesheet\" href=\"/assets/worth.css\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body><main class=\"error-page\"><a class=\"wordmark\" href=\"/\">worth</a><h1>Review your changes</h1><p role=\"alert\">{}</p><p>Use Back to return to your form with your entries, then correct the fields and submit again.</p><a href=\"/\">Return to Worth</a></main></body></html>",
                     escape(&message)
                 );
                 let mut recovery = recovery_params.clone();
@@ -536,38 +572,14 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
         }
     };
     let cookie = format!(
-        "_worth_rust_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400{}",
+        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400{}",
+        cookie_name(&state),
         session.token,
         if state.secure_cookies { "; Secure" } else { "" }
     );
     response
         .headers_mut()
         .insert(header::SET_COOKIE, cookie.parse().unwrap());
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    response
-        .headers_mut()
-        .insert("x-content-type-options", "nosniff".parse().unwrap());
-    // A no-referrer policy suppresses Origin on native form submissions.
-    response
-        .headers_mut()
-        .insert("referrer-policy", "same-origin".parse().unwrap());
-    response
-        .headers_mut()
-        .insert("x-frame-options", "DENY".parse().unwrap());
-    response.headers_mut().insert(
-        "content-security-policy",
-        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
-            .parse()
-            .unwrap(),
-    );
-    response.headers_mut().insert(
-        "permissions-policy",
-        "publickey-credentials-create=(self), publickey-credentials-get=(self)"
-            .parse()
-            .unwrap(),
-    );
     response
 }
 pub fn escape(s: &str) -> String {
@@ -693,6 +705,28 @@ pub async fn change_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn readiness_fails_closed_while_liveness_stays_up() -> Result<()> {
+        use tower::ServiceExt;
+        let pool = PgPoolOptions::new().connect_lazy("postgresql://localhost/unused")?;
+        pool.close().await;
+        let app = router(AppState::new(pool, [0; 32], false)?);
+        for (path, status) in [
+            ("/up", StatusCode::OK),
+            ("/ready", StatusCode::SERVICE_UNAVAILABLE),
+            ("/sign_in", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(Request::get(path).body(axum::body::Body::empty())?)
+                .await?;
+            assert_eq!(r.status(), status);
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            assert!(!r.headers().contains_key("set-cookie"));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn bounded_forms_keep_normal_arrays_and_require_object_bodies() -> Result<()> {

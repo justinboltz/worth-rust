@@ -21,6 +21,7 @@ services:
       DATABASE_URL: postgresql://worth:worth-local-development@db/worth_rust_development
       BIND_ADDRESS: 0.0.0.0:3001
       COOKIE_SECURE: "false"
+      WORTH_LOCAL_COMPOSE: "true"
     ports:
       - "127.0.0.1:3001:3001"
     depends_on:

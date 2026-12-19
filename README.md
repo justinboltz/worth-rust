@@ -148,7 +148,18 @@ The checker translates the Rust used by Worth on every run. It requires no
 database, application secrets, or bank connection.
 
 Run the server from the repository root, or set `WORTH_ASSET_ROOT` to the directory
-containing `templates/` and `static/`. For production, use TLS, `COOKIE_SECURE=true`,
-a private database connection, and a securely stored encryption key. Deployment,
+containing `templates/` and `static/`. Hosted instances require a single HTTPS `WORTH_ORIGIN`, secure cookies and a private
+PostgreSQL Unix socket or `sslmode=verify-full`. Keep the encryption key in a
+secret store. Secure sessions use a new host-only cookie, so sign in again
+after upgrading. Keep the service behind a proxy that enforces HTTPS and
+preserves Host. Use `/up` for liveness and `/ready` to check database access.
+Only use `WORTH_LOCAL_COMPOSE` with the included loopback-only Compose file.
+
+Hosted registration defaults to closed. Provision the owner privately or open
+`WORTH_ALLOW_SIGNUP=true` temporarily while the service is accessible only to
+you, then close registration and restart. Existing logins continue to work.
+Local development defaults to open registration.
+
+Deployment,
 Play Store release, push notifications, offline operation, bill payment, investment
 analytics, and FX conversion are outside this implementation, as in the source app.

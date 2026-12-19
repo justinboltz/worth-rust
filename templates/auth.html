@@ -50,7 +50,7 @@
       {% endif %}
       <button class="button-primary">{% if auth_kind=='password' %}Change password{% else %}{{ title }}{% endif %}</button>
     </form>
-    {% if auth_kind=='sign_in' %}<p>New to Worth? <a href="/sign_up">Create an account</a></p>
+    {% if auth_kind=='sign_in' and allow_signup %}<p>New to Worth? <a href="/sign_up">Create an account</a></p>
     {% elif auth_kind=='sign_up' %}<p>Already have an account? <a href="/sign_in">Sign in</a></p>{% endif %}
   {% endif %}
 </section>
