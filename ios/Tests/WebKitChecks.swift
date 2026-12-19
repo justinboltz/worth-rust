@@ -218,10 +218,47 @@ struct WebKitChecks {
             try await wait("Import preview") {
                 try await web.evaluateJavaScript("Boolean(document.querySelector('[name=commit_import]'))") as? Bool == true
             }
+            try await js("const balances = document.querySelector('#observations'); if (balances) balances.open = true")
+            for width in [320, 390] {
+                web.frame.size.width = CGFloat(width)
+                try await wait("Readable import preview at \(width)") {
+                    try await web.evaluateJavaScript("""
+                      (() => {
+                        if (window.innerWidth !== \(width)) return false;
+                        const previews = document.querySelectorAll('.import-preview');
+                        if (previews.length !== \(filename.hasSuffix(".xlsx") ? 2 : 1)) return false;
+                        return [...previews].every(table => {
+                          const row = table.querySelector('tbody tr');
+                          const status = row?.querySelector('.preview-status');
+                          const date = row?.querySelector('.preview-date');
+                          return status && date && status.clientWidth > 160 && date.clientWidth > 70 &&
+                            table.scrollWidth <= table.clientWidth + 1;
+                        });
+                      })()
+                      """) as? Bool == true
+                }
+            }
+            if filename == "mint.csv" {
+                try await js("""
+                  for (const [source, target] of [['Groceries', 'Food & Dining > Groceries'], ['Salary', 'Income > Salary']]) {
+                    const field = document.getElementsByName('categories[' + source + ']')[0];
+                    const choice = [...field.options].find(option => option.textContent.trim() === target);
+                    field.value = choice.value;
+                  }
+                  """)
+            }
             try await js("document.querySelector('[name=commit_import]').click()")
             try await wait("Receipt") {
-                try await web.evaluateJavaScript("document.querySelector('h1')?.textContent === 'Import receipt'") as? Bool == true
+                guard !browser.busy else { return false }
+                return try await web.evaluateJavaScript("""
+                  document.readyState === 'complete' && document.querySelector('h1')?.textContent === 'Import receipt'
+                    && Boolean(document.querySelector('.receipt dt'))
+                  """) as? Bool == true
             }
+            guard try await web.evaluateJavaScript("""
+              [...document.querySelectorAll('.receipt dt')].every(label =>
+                Math.abs(label.getBoundingClientRect().top - label.nextElementSibling.getBoundingClientRect().top) < 5)
+              """) as? Bool == true else { throw Failure("Misaligned receipt counts") }
         }
         for expected in [4, 0] {
             try await upload("tiller.xlsx")
@@ -237,7 +274,16 @@ struct WebKitChecks {
           [...document.querySelectorAll('.receipt dt')].some(dt =>
             dt.textContent.trim() === 'Transactions' && dt.nextElementSibling.textContent === '2')
           """) as? Bool == true else { throw Failure("Wrong CSV transaction count") }
-        print("Excel, duplicate replay, balance counts and CSV import passed")
+        try await visit("/transactions")
+        try await js("document.querySelector('a[download]').click()")
+        try await wait("Mapped CSV") { browser.exporting || browser.message != nil }
+        let exported = String(decoding: browser.document?.contents ?? Data(), as: UTF8.self)
+        guard exported.contains("2026-11-01,Market,25.5000,USD,Food & Dining > Groceries,Checking,weekly,"),
+              exported.contains("2026-11-02,Payroll,-2500.0000,USD,Income > Salary,Checking,pay,")
+        else { throw Failure("CSV import lost category, account, notes or signed amount") }
+        browser.exporting = false
+        browser.document = nil
+        print("Excel, duplicate replay, balance counts, mapped CSV import and export passed")
         let routes = ["/", "/transactions", "/transactions/new", "/transactions/duplicates",
                       "/categories", "/transaction_rules", "/budgets", "/my-assets",
                       "/recurring", "/trends", "/imports/new", "/password/edit"]
@@ -271,6 +317,10 @@ struct WebKitChecks {
                 let overflow = try await web.evaluateJavaScript(
                     "document.documentElement.scrollWidth - window.innerWidth") as? Int
                 if let overflow, overflow > 1 { throw Failure("Horizontal overflow of \(overflow) on \(path) at \(width)") }
+                guard try await web.evaluateJavaScript("""
+                  [...document.querySelectorAll('.field input[type=date]')].every(input =>
+                    input.getBoundingClientRect().right <= input.parentElement.getBoundingClientRect().right + 1)
+                  """) as? Bool == true else { throw Failure("Clipped date field on \(path) at \(width)") }
             }
         }
         print("12 signed-in screens passed at three WebKit widths")

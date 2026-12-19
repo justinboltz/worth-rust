@@ -26,7 +26,39 @@
 .import-heading .actions form,.import-draft form {margin:0}
 @media(max-width:560px){.import-draft .actions{width:100%;justify-content:space-between}.import-draft .actions>*{flex:1 1 8rem}.import-draft button,.import-draft a{display:flex;align-items:center;min-height:44px;width:100%}}
 .ledger-rows .select-rows span { display: none; }
+.receipt dt { margin: 0; }
+.receipt { align-items: baseline; }
+.import-preview .source-label { display: none; }
+/* iOS gives date inputs extra padding outside the field width. */
+@supports (-webkit-touch-callout: none) {
+  .field input[type=date] { appearance: none; box-sizing: border-box; min-height: 44px; }
+}
 @media (max-width: 700px) {
+  .import-preview .source-label { display: inline; font-weight: 600; }
+  .import-preview, .import-preview tbody { display: block; }
+  .import-preview thead {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+  }
+  .import-preview tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) fit-content(50%);
+    grid-template-areas: "row date" "item amount" "category category" "status status";
+    gap: .3rem .6rem; padding: .85rem 0; border-bottom: 1px solid var(--line);
+  }
+  .balance-preview tbody tr { grid-template-areas: "date date" "item amount" "status status"; }
+  .import-preview td { min-width: 0; padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
+  .import-preview .preview-row { grid-area: row; }
+  .import-preview .preview-row::before { content: "Row "; }
+  .import-preview .preview-date { grid-area: date; text-align: right; }
+  .balance-preview .preview-date { text-align: left; }
+  .import-preview .preview-item { grid-area: item; font-weight: 600; }
+  .import-preview .number { grid-area: amount; font-weight: 650; }
+  .import-preview .preview-category { grid-area: category; }
+  .import-preview .preview-status { grid-area: status; }
+  .import-preview .preview-row, .import-preview .preview-date,
+  .import-preview .preview-category, .import-preview small { color: var(--worth-muted); font-weight: 400; }
+  .import-preview .check { margin: 0; min-height: 44px; }
+  .import-preview .empty { grid-column: 1 / -1; }
   /* Preserve the amount and description together on small screens. */
   .ledger-rows, .ledger-rows thead, .ledger-rows thead tr, .ledger-rows tbody { display: block; }
   .ledger-rows th:not(.select-rows) {
