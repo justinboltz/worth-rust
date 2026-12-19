@@ -2,6 +2,7 @@ package app.worth.mobile
 
 import android.os.Bundle
 import android.view.View
+import dev.hotwire.core.turbo.errors.HttpError
 import dev.hotwire.core.turbo.errors.VisitError
 import dev.hotwire.navigation.destinations.HotwireDestinationDeepLink
 import dev.hotwire.navigation.fragments.HotwireWebFragment
@@ -20,6 +21,13 @@ class WorthWebFragment : HotwireWebFragment() {
                 }
             }
         }
+    }
+
+    override fun onVisitErrorReceived(location: String, error: VisitError) {
+        // Worth renders an editable form and inline feedback for HTTP 422.
+        // A native retry view would cover that form and intercept taps.
+        if (error == HttpError.ClientError.UnprocessableEntity) return
+        super.onVisitErrorReceived(location, error)
     }
 
     override fun createErrorView(error: VisitError): View =
