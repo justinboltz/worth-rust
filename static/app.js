@@ -3,9 +3,25 @@ document.addEventListener('submit', (event) => {
   const form = event.target;
   if (form.dataset.confirm && !window.confirm(form.dataset.confirm)) event.preventDefault();
 });
-document.addEventListener('change', (event) => {
-  if (event.target.matches('[data-select-all]')) {
-    event.target.closest('form').querySelectorAll('input[name="ids[]"]').forEach(input => { input.checked = event.target.checked; });
+function syncTransactionSelection(toggle) {
+  const rows = toggle.form.querySelectorAll('input[name="ids[]"]');
+  const count = Array.from(rows).filter(row => row.checked).length;
+  toggle.disabled = rows.length === 0;
+  toggle.checked = count > 0 && count === rows.length;
+  toggle.indeterminate = count > 0 && count < rows.length;
+}
+
+function restoreTransactionSelection() {
+  document.querySelectorAll('[data-select-all]').forEach(syncTransactionSelection);
+}
+window.addEventListener('pageshow', restoreTransactionSelection);
+document.addEventListener('turbo:render', restoreTransactionSelection);
+document.addEventListener('change', ({target}) => {
+  if (target.matches('[data-select-all]')) {
+    target.form.querySelectorAll('input[name="ids[]"]').forEach(row => { row.checked = target.checked; });
+  } else if (target.matches('input[name="ids[]"]')) {
+    const toggle = target.form.querySelector('[data-select-all]');
+    if (toggle) syncTransactionSelection(toggle);
   }
 });
 document.addEventListener('click', async (event) => {

@@ -727,6 +727,29 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn shell_uses_the_current_frontend_assets() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let state = AppState::new(pool, [0; 32], false).unwrap();
+        let html = state
+            .templates
+            .get_template("app.html")
+            .unwrap()
+            .render(template_value(
+                &json!({"screen":"auth","auth_kind":"sign_in","params":{},"draft":{}}),
+            ))
+            .unwrap();
+        for name in ["app.js", "passkeys.js", "worth.css"] {
+            let contents =
+                std::fs::read_to_string(state.asset_root.join("static").join(name)).unwrap();
+            let version = domain::hash(&contents);
+            assert!(html.contains(&format!(
+                r#"/assets/{name}?v={}" data-turbo-track="reload""#,
+                &version[..16]
+            )));
+        }
+    }
+
+    #[tokio::test]
     async fn new_csv_previews_category_choices_before_any_mapping_is_saved() {
         let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
         let state = AppState::new(pool, [0; 32], false).unwrap();

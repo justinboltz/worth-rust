@@ -77,6 +77,23 @@ impl AppState {
             .map(std::path::PathBuf::from)
             .unwrap_or(std::env::current_dir()?);
         env.set_loader(minijinja::path_loader(asset_root.join("templates")));
+        // Change the URL only when a script or stylesheet changes. Turbo can
+        // then reload the page instead of keeping handlers from an older build.
+        let mut versions = HashMap::new();
+        for entry in std::fs::read_dir(asset_root.join("static"))? {
+            let file = entry?.path();
+            if matches!(
+                file.extension().and_then(|ext| ext.to_str()),
+                Some("css" | "js")
+            ) {
+                let digest = domain::hash(&std::fs::read_to_string(&file)?);
+                versions.insert(
+                    file.file_name().unwrap().to_string_lossy().into_owned(),
+                    digest[..16].to_owned(),
+                );
+            }
+        }
+        env.add_global("asset_versions", versions);
         env.add_filter("money", |v: minijinja::Value, currency: Option<String>| {
             let currency = currency.as_deref().unwrap_or("USD");
             if v.is_none() || v.is_undefined() {
