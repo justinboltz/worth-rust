@@ -481,7 +481,7 @@
 				TARGETED_DEVICE_FAMILY = "1,2";
 				VALIDATE_PRODUCT = YES;
 				WORTH_DEBUG_ID = app.worth.mobile.ios.debug;
-				WORTH_HOST = "";
+				WORTH_HOST = "worth-justinboltz.onrender.com";
 			};
 			name = Release;
 		};

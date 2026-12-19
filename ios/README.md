@@ -72,8 +72,9 @@ the automated suite so you can interact with system prompts.
 
 ## Hosting and security
 
-- Set the app target's `WORTH_HOST` to the exact hosted domain without scheme,
-  path or port. Physical devices and release builds require HTTPS on port 443.
+- Release builds open `https://worth-justinboltz.onrender.com`. Override the app
+  target's `WORTH_HOST` to use your own domain without a scheme, path or port.
+  Physical devices and release builds require HTTPS on port 443.
   A missing or invalid host shows a setup message. The release display name is
   **Worth**. Choose the signing team and a registered bundle ID before distribution.
 - The web session lives in a nonpersistent WebKit store. Relaunching after process
