@@ -506,7 +506,11 @@ pub async fn page(
                     context["preview"] = preview;
                 }
                 context["batch"] = actions::select(&batch, &["id", "imported_at", "settings"]);
-                context["title"] = json!("Review import");
+                context["title"] = json!(if batch["imported_at"].is_null() {
+                    "Review import"
+                } else {
+                    "Import receipt"
+                });
             } else {
                 context["profiles"] = json!(db::rows(&mut conn, "import_profiles", user).await?);
                 let recent: Vec<Value> = sqlx::query_scalar(

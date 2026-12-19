@@ -545,7 +545,10 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
         ],
     )
     .await;
-    a.get(&format!("/imports/{}", batch.id("id"))).await;
+    let receipt = a.get(&format!("/imports/{}", batch.id("id"))).await;
+    assert!(receipt.contains("<h1>Import receipt</h1>") && !receipt.contains("previews expire"));
+    let review = a.get("/transactions/duplicates").await;
+    assert!(review.contains(r#"href="/transactions?flag=duplicate""#));
     let mut conn = pool.acquire().await?;
     let l = Ledger::load(&mut conn, user).await?;
     let checking = l
