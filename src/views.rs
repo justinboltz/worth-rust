@@ -230,12 +230,34 @@ pub async fn page(
                 context["page"] = json!(page);
                 context["pages"] = json!(pages);
                 context["per_page"] = json!(per_page);
-                let mut pairs = p.as_object().cloned().unwrap_or_default();
-                pairs.remove("page");
-                pairs.remove("notice");
+                // Only search filters belong in the export and paging URLs.
+                let filters = [
+                    "q",
+                    "from",
+                    "to",
+                    "account_id",
+                    "category_id",
+                    "currency",
+                    "source",
+                    "source_account_name",
+                    "tag",
+                    "min_amount",
+                    "max_amount",
+                    "flow",
+                    "flag",
+                    "expense_type",
+                    "reportable",
+                    "sort",
+                    "direction",
+                    "per_page",
+                ];
                 context["filter_query"] = json!(
                     url::form_urlencoded::Serializer::new(String::new())
-                        .extend_pairs(pairs.iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s))))
+                        .extend_pairs(
+                            filters
+                                .into_iter()
+                                .filter_map(|key| p[key].as_str().map(|value| (key, value)))
+                        )
                         .finish()
                 );
             }

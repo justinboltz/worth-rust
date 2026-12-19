@@ -231,6 +231,24 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
         .next()
         .unwrap()
         .parse()?;
+    let selected = transaction.to_string();
+    let (status, review, _) = a
+        .post(
+            "/transactions/bulk_update",
+            &[("ids[]", &selected), ("duplicate_review", "1")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(review.contains("<h1>Review duplicates</h1>"));
+    let (status, bulk_error, _) = a
+        .post("/transactions/bulk_update", &[("ids[]", &selected)])
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!bulk_error.contains("authenticity_token="));
+    assert!(bulk_error.contains(r#"aria-label="Select Market" checked"#));
+    let single = a.get("/transactions?q=Market&source=manual&tag=food&min_amount=100&max_amount=125&reportable=1").await;
+    assert!(single.contains("<h2>1 transaction</h2>"));
+    assert!(single.contains(r#"/transactions.csv?q=Market&amp;source=manual&amp;tag=food&amp;min_amount=100&amp;max_amount=125&amp;reportable=1"#));
     let html = a.get(&format!("/transactions/{transaction}")).await;
     assert!(html.contains("&lt;script&gt;alert(1)&lt;"), "{}", html);
     assert!(!html.contains("<script>alert(1)</script>"));

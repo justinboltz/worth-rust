@@ -488,12 +488,20 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
                     escape(&message)
                 );
                 let mut recovery = recovery_params.clone();
+                if let Some(fields) = recovery.as_object_mut() {
+                    fields.remove("authenticity_token");
+                }
                 recovery["_recover_form"] = json!(!is_get);
                 let recovery_path = path
                     .strip_suffix("/split")
                     .or_else(|| path.strip_suffix("/unsplit"))
                     .unwrap_or(&path);
-                let recovery_path = if !is_get && recovery_path == "/transactions" {
+                let recovery_path = if !is_get
+                    && path == "/transactions/bulk_update"
+                    && recovery.s("duplicate_review") == "1"
+                {
+                    "/transactions/duplicates"
+                } else if !is_get && recovery_path == "/transactions" {
                     "/transactions/new"
                 } else {
                     recovery_path
