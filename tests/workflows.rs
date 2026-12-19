@@ -1055,6 +1055,11 @@ async fn passkey_workflow(pool: &PgPool) -> Result<()> {
             .contains("Use a passkey")
     );
     owner.denied().await;
+    let (status, _, location) = other_device
+        .request("GET", "/sign_in/passkey", String::new(), "")
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location, "/sign_in");
     other_device.get("/sign_in").await;
     other_device
         .api("login/start", json!({}), StatusCode::UNPROCESSABLE_ENTITY)

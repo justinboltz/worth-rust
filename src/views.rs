@@ -93,6 +93,17 @@ pub async fn page(
             context["screen"] = json!("auth");
             context["auth_kind"] = json!(section);
             if path == "/sign_in/passkey" {
+                // A separate browser session (for example, an Android Custom
+                // Tab) must start its own sign-in before it can use a passkey.
+                if user != 0 {
+                    return Ok(axum::response::Redirect::to("/").into_response());
+                }
+                let pending: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM passkey_challenges WHERE session_hash=$1 AND purpose='login' AND expires_at>now())"
+                ).bind(domain::hash(&session.token)).fetch_one(&mut *conn).await?;
+                if !pending {
+                    return Ok(axum::response::Redirect::to("/sign_in").into_response());
+                }
                 context["auth_kind"] = json!("passkey");
             } else if section == "password" && user != 0 {
                 context["passkeys_enabled"] = json!(state.webauthn.is_some());
