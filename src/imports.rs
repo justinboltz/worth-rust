@@ -29,23 +29,47 @@ pub fn fixed(n: Decimal) -> String {
     if s.contains('.') { s } else { format!("{s}.0") }
 }
 pub fn money(raw: &str) -> Result<Decimal> {
-    let mut s = raw.replace([',', '$', ' '], "");
-    if s.starts_with('(') && s.ends_with(')') {
-        s = format!("-{}", &s[1..s.len() - 1])
+    // Only strip punctuation after checking its position. A decimal comma
+    // mistaken for a grouping separator can change the amount by 100x.
+    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:[+-]?\s*\$?|\$\s*[+-]?)\s*",
+            r"(?:(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,3}(?: [0-9]{3})+)(?:\.[0-9]*)?|\.[0-9]+)",
+            r"(?:[Ee][+-]?[0-9]+)?$"
+        )).unwrap()
+    });
+    let text = raw
+        .trim()
+        .replace('−', "-")
+        .replace(['\u{a0}', '\u{202f}'], " ");
+    let accounting = text.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+    let number = accounting.unwrap_or(&text).trim();
+    if !NUMBER.is_match(number) {
+        bail!("Invalid amount. Use a decimal point and groups of three digits for thousands.")
     }
-    domain::amount(&s)
+    let clean = number
+        .replace([',', '$'], "")
+        .replace(char::is_whitespace, "");
+    if accounting.is_some() && clean.starts_with(['+', '-']) {
+        bail!("Use either parentheses or a sign for a negative amount")
+    }
+    let amount = domain::amount(&clean)?;
+    Ok(if accounting.is_some() {
+        -amount
+    } else {
+        amount
+    })
 }
 fn hidden(s: &str) -> bool {
     ["hide", "hidden", "true", "yes", "1"].contains(&s.to_lowercase().as_str())
 }
 fn parse_date(s: &str, epoch: NaiveDate) -> Result<NaiveDate> {
     let date = if let Ok(n) = Decimal::from_str(s) {
-        epoch
-            + Duration::days(
-                n.floor()
-                    .to_i64()
-                    .ok_or_else(|| anyhow::anyhow!("Invalid date"))?,
-            )
+        n.floor()
+            .to_i64()
+            .and_then(Duration::try_days)
+            .and_then(|offset| epoch.checked_add_signed(offset))
+            .ok_or_else(|| anyhow::anyhow!("Invalid Excel date"))?
     } else {
         NaiveDate::parse_from_str(s, "%m/%d/%Y")
             .or_else(|_| NaiveDate::parse_from_str(s, "%Y-%m-%d"))?
@@ -607,6 +631,9 @@ pub fn csv_preview(batch: &Value, l: &Ledger) -> Result<Value> {
                 rows.push(json!({"number":index+2,"error":e.to_string()}));
             }
         }
+    }
+    if rows.is_empty() {
+        errors.push("CSV has no transaction rows".to_string());
     }
     let mut source_categories = source_categories
         .into_iter()
@@ -1448,6 +1475,54 @@ pub async fn handle(state: &AppState, user: i64, path: &str, input: Input) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn money_validates_grouping_before_removing_separators() {
+        for (raw, expected) in [
+            (" $1,234.5678 ", "1234.5678"),
+            ("($1,234.56)", "-1234.56"),
+            ("-$ 12.34", "-12.34"),
+            ("$-12.34", "-12.34"),
+            ("1 234.50", "1234.50"),
+            (".50", "0.50"),
+            ("−0.0012", "-0.0012"),
+            ("1E-4", "0.0001"),
+        ] {
+            assert_eq!(
+                money(raw).unwrap(),
+                domain::amount(expected).unwrap(),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "12,34", "1,23.45", "1,234,56", "1 2", "3$4", "4.1,2", "(-5)", "1_2", "12.00001",
+        ] {
+            assert!(money(raw).is_err(), "accepted {raw}");
+        }
+    }
+
+    #[test]
+    fn invalid_excel_serials_return_row_errors_instead_of_panicking() {
+        let epoch = domain::date("1899-12-30").unwrap();
+        for serial in ["9223372036854775807", "-9223372036854775808", "1000000000"] {
+            assert!(parse_date(serial, epoch).is_err());
+        }
+        assert_eq!(
+            parse_date("45292.75", epoch).unwrap(),
+            domain::date("2024-01-01").unwrap()
+        );
+    }
+
+    #[test]
+    fn csv_does_not_allow_empty_files_or_ambiguous_amounts() {
+        for csv in [
+            "Date,Description,Amount\n",
+            "Date,Description,Amount\n2025-01-01,Store,\"12,34\"\n",
+        ] {
+            let preview = csv_preview(&json!({"csv_text":csv}), &Ledger::default()).unwrap();
+            assert!(!preview["errors"].as_array().unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn replay_recognizes_imports_and_preserves_existing_balances() {
