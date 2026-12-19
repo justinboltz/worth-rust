@@ -73,6 +73,17 @@ Run `bin/audit-dependencies` with cargo-audit 0.23.0 on the intended build syste
 
 Use `cargo audit` and `cargo tree --locked --edges normal,build` to repeat those checks. Run `cargo test --locked --lib` and `cargo test --locked --test domain` for database-free tests. The workflow suite requires a disposable PostgreSQL admin URL through `WORTH_TEST_ADMIN_URL`. It creates and drops its own randomly named database. The WebAuthn test uses the library's software authenticator in a test-only dependency to simulate user verification. This exercises the server protocol and database state transitions. For a browser recovery rehearsal, use a fresh disposable server with open registration and an HTTP localhost origin. Set `WORTH_QA_ORIGIN` to that exact URL and run `node tests/backup-passkey.cjs` with Playwright and Chrome available. It creates an account with virtual authenticators and leaves it in the disposable database. Hardware, biometric accuracy, native app unlock and hosted configuration remain unverified.
 
+## Rehearse a workbook import and export
+
+Run the local disposable test server with open registration and
+`WORTH_PASSWORD_BLOCKLIST=tests/fixtures/blocked-example.txt` from the
+repository root. This single synthetic entry is for testing only. With
+Playwright and Chrome available, run
+`WORTH_QA_ORIGIN=http://localhost:3001 node tests/browser-import.cjs`
+using the test port. It checks password screening, Unicode sign-in, Excel
+import and replay, preservation of daily balances and a real CSV download.
+It leaves the synthetic user and records in the disposable database.
+
 ## Rehearse two active sessions
 
 On an empty disposable **local test database**, start the release build on
