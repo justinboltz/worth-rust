@@ -805,9 +805,15 @@ async fn budgets(
     method: &str,
     p: &Value,
 ) -> Result<Response> {
+    let return_to = if p.s("month").is_empty() {
+        "/budgets".to_owned()
+    } else {
+        let month = domain::date(&format!("{}-01", p.s("month")))?;
+        format!("/budgets?month={}", month.format("%Y-%m"))
+    };
     if method == "DELETE" {
         db::delete(conn, "budgets", user, required_id(id)?).await?;
-        return Ok(web::redirect("/budgets", "Budget removed."));
+        return Ok(web::redirect(&return_to, "Budget removed."));
     }
     let mut b = if let Some(id) = id {
         db::owned(conn, "budgets", user, id).await?
@@ -843,7 +849,7 @@ async fn budgets(
         bail!("Category overlaps an existing parent or child budget")
     }
     db::save(conn, "budgets", user, id, b).await?;
-    Ok(web::redirect("/budgets", "Recurring budget saved."))
+    Ok(web::redirect(&return_to, "Recurring budget saved."))
 }
 async fn assets(
     conn: &mut PgConnection,

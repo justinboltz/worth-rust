@@ -409,17 +409,27 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     drop(conn);
     a.save(&format!("/transactions/{transaction}"), &[("hidden", "0")])
         .await;
-    a.save(
-        "/budgets",
-        &[
-            ("category_id", &category.to_string()),
-            ("amount", "200"),
-            ("currency", "USD"),
-            ("starts_on", "2026-11-01"),
-            ("rollover", "1"),
-        ],
-    )
-    .await;
+    let budget_page = "/budgets?month=2026-11";
+    assert!(
+        a.get(budget_page)
+            .await
+            .contains(r#"budgets?month=2026-11" method="post""#)
+    );
+    let location = a
+        .save(
+            budget_page,
+            &[
+                ("category_id", &category.to_string()),
+                ("amount", "200"),
+                ("currency", "USD"),
+                ("starts_on", "2026-11-01"),
+                ("rollover", "1"),
+            ],
+        )
+        .await;
+    assert!(location.starts_with("/budgets?month=2026-11&notice="));
+    let page = a.get(&location).await;
+    assert!(page.contains(r#"?month=2026-11" method="post" class="inline-form""#));
     let (status, _, _) = a
         .post(
             "/budgets",
