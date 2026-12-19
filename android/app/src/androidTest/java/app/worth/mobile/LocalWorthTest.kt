@@ -126,14 +126,16 @@ class LocalWorthTest {
         }
         var point = ""
         awaitState("tap target $label") {
+            val previous = point
             point = inspect("""(() => {
                 const e=$find
-                if (!e) return ''
+                if (!e || document.readyState === 'loading') return ''
                 const r=e.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height/2
                 if(!e.contains(document.elementFromPoint(x, y))) return ''
                 return [Math.round(left+x*devicePixelRatio),Math.round(topY+y*devicePixelRatio)].join(',')
             })()""")
-            point.contains(',')
+            // Wait for the WebView and toolbar to finish moving on cold start.
+            point.contains(',') && point == previous
         }
         val (x, y) = point.split(',').map { it.toInt() }
         check(device.click(x, y))
@@ -199,7 +201,9 @@ class LocalWorthTest {
         }
         val doc = device.findObject(UiSelector().text(filename))
         check(doc.waitForExists(4000)) { "Fixture missing from Downloads: $filename" }
-        check(doc.click())
+        // DocumentsUI can close before UiAutomator acknowledges the tap.
+        // Require the WebView to receive this exact file before proceeding.
+        doc.click()
         awaitState("selected $filename") {
             inspect("document.querySelector('input[type=file]')?.files[0]?.name") == filename
         }
