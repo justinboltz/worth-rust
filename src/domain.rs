@@ -236,6 +236,18 @@ impl Ledger {
     pub fn category(&self, id: i64) -> Option<&Value> {
         self.categories.iter().find(|v| v.id("id") == id)
     }
+    // Include the parent and every line so an older form cannot undo another tab's edits.
+    pub fn split_revision(&self, parent: i64) -> String {
+        let mut revisions = self
+            .transactions
+            .iter()
+            .filter(|row| row.id("id") == parent || row.id("parent_id") == parent)
+            .map(|row| (row.id("id"), row.s("updated_at")))
+            .collect::<Vec<_>>();
+        revisions.sort_unstable();
+        hash(&json!(revisions).to_string())
+    }
+
     pub fn transaction(&self, id: i64) -> Option<&Value> {
         // A missing parent_id reads as zero. Top-level rows never need a parent lookup.
         if id == 0 {

@@ -312,6 +312,80 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
         domain::amount("100.25")?
     );
     drop(conn);
+    let split_path = format!("/transactions/{transaction}/split");
+    let before = l.split_revision(transaction);
+    let ids = l
+        .transactions
+        .iter()
+        .filter(|row| row.id("parent_id") == transaction)
+        .map(|row| row.id("id").to_string())
+        .collect::<Vec<_>>();
+    a.save(
+        "/transactions/bulk_update",
+        &[
+            ("ids[]", &ids[1]),
+            ("bulk[hidden]", "1"),
+            ("bulk[expense_type]", "fixed"),
+            ("bulk[tags]", "stored"),
+        ],
+    )
+    .await;
+    let mut conn = pool.acquire().await?;
+    let current = Ledger::load(&mut conn, user)
+        .await?
+        .split_revision(transaction);
+    drop(conn);
+    let form = a.get(&format!("/transactions/{transaction}")).await;
+    assert!(form.contains(&format!(r#"name="split_revision" value="{current}""#)));
+    assert!(form.contains(&format!(r#"name="splits[1][id]" value="{}""#, ids[1])));
+    let category_id = category.to_string();
+    let mut edits = [
+        ("split_revision", before.as_str()),
+        ("splits[0][id]", ids[0].as_str()),
+        ("splits[0][name]", "Food edited"),
+        ("splits[0][category_id]", category_id.as_str()),
+        ("splits[0][amount]", "60.2501"),
+        ("splits[1][id]", ids[1].as_str()),
+        ("splits[1][name]", "Household"),
+        ("splits[1][amount]", "39.9999"),
+    ];
+    let (status, stale, _) = a.post(&split_path, &edits).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(stale.contains("This transaction changed"));
+    edits[0].1 = &current;
+    edits[5].1 = &ids[0];
+    assert_eq!(
+        a.post(&split_path, &edits).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    edits[5].1 = &ids[1];
+    a.save(&split_path, &edits).await;
+    let mut conn = pool.acquire().await?;
+    let edited = Ledger::load(&mut conn, user).await?;
+    drop(conn);
+    let retained = edited.transaction(ids[1].parse()?).unwrap();
+    assert!(retained.flag("hidden"));
+    assert_eq!(retained.s("tags"), "stored");
+    assert_eq!(retained.s("expense_type"), "fixed");
+    assert_eq!(
+        edited.transaction(ids[0].parse()?).unwrap().s("name"),
+        "Food edited"
+    );
+    assert_eq!(
+        edited
+            .report(
+                domain::date("2026-11-01")?,
+                domain::date("2026-11-30")?,
+                "USD"
+            )
+            .dec("spending"),
+        domain::amount("60.2501")?
+    );
+    a.save(
+        "/transactions/bulk_update",
+        &[("ids[]", &ids[1]), ("bulk[hidden]", "0")],
+    )
+    .await;
     a.save(
         &format!("/transactions/{transaction}"),
         &[("hidden", "1"), ("amount", "999")],

@@ -288,6 +288,17 @@ async fn transactions(
             "Selected transactions updated.",
         ));
     }
+    if matches!(action, "split" | "unsplit") {
+        let id = required_id(id)?;
+        let parent = l
+            .transaction(id)
+            .ok_or_else(|| anyhow::anyhow!("Transaction is unavailable"))?;
+        if (parent.flag("is_split") || !p.s("split_revision").is_empty())
+            && p.s("split_revision") != l.split_revision(id)
+        {
+            bail!("This transaction changed. Review the latest lines before saving again.")
+        }
+    }
     if action == "split" {
         let id = required_id(id)?;
         let parent = db::owned(conn, "transactions", user, id).await?;
@@ -311,12 +322,23 @@ async fn transactions(
         if !crate::ledger_math::valid_split(domain::ledger_units(parent.dec("amount")), &parts) {
             bail!("Splits must add up to the original amount")
         }
-        sqlx::query("DELETE FROM transactions WHERE user_id=$1 AND parent_id=$2")
-            .bind(user)
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
+        let mut kept = HashSet::new();
+        let children = l
+            .transactions
+            .iter()
+            .filter(|t| t.id("parent_id") == id)
+            .map(|t| (t.id("id"), t))
+            .collect::<std::collections::HashMap<_, _>>();
         for (r, units) in rows.into_iter().zip(parts) {
+            let existing = if r["id"].is_null() {
+                None
+            } else {
+                let line_id = r.id("id");
+                if !kept.insert(line_id) || !children.contains_key(&line_id) {
+                    bail!("Choose an existing line from this split only")
+                }
+                Some(line_id)
+            };
             let mut child = select(
                 &parent,
                 &[
@@ -326,15 +348,44 @@ async fn transactions(
                     "source_account_name",
                     "date",
                     "iso_currency_code",
-                    "tags",
                 ],
             );
-            merge(
-                &mut child,
-                json!({"parent_id":id,"amount":domain::units_text(units),"name":if r.s("name").is_empty(){parent.s("name")}else{r.s("name")},"category_id":if r.id("category_id")==0{Value::Null}else{json!(r.id("category_id"))},"category_locked":true,"category_origin":"split","category_reason":"Your split category"}),
-            );
-            db::save(conn, "transactions", user, None, child).await?;
+            if existing.is_none() {
+                child["tags"] = parent["tags"].clone();
+            }
+            child["parent_id"] = json!(id);
+            child["amount"] = json!(domain::units_text(units));
+            child["name"] = json!(if r.s("name").is_empty() {
+                parent.s("name")
+            } else {
+                r.s("name")
+            });
+            if existing
+                .is_none_or(|line_id| children[&line_id].id("category_id") != r.id("category_id"))
+            {
+                merge(
+                    &mut child,
+                    json!({
+                        "category_id":if r.id("category_id")==0 { Value::Null } else { json!(r.id("category_id")) },
+                        "category_locked":true, "category_origin":"split", "category_reason":"Your split category",
+                        "suggested_category_id":null, "category_suggestion_reason":null
+                    }),
+                );
+            }
+            db::save(conn, "transactions", user, existing, child).await?;
         }
+        // Only remove previous lines that were explicitly dropped from the editor.
+        let removed = children
+            .keys()
+            .filter(|key| !kept.contains(*key))
+            .copied()
+            .collect::<Vec<_>>();
+        sqlx::query("DELETE FROM transactions WHERE user_id=$1 AND parent_id=$2 AND id=ANY($3)")
+            .bind(user)
+            .bind(id)
+            .bind(removed)
+            .execute(&mut *conn)
+            .await?;
         db::save(
             conn,
             "transactions",

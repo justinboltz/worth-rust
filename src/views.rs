@@ -183,6 +183,9 @@ pub async fn page(
                     json!({"source":"manual","date":domain::today(),"iso_currency_code":"USD","name":"","amount":"","tags":""})
                 };
                 let root = draft.id("id");
+                if root != 0 {
+                    context["split_revision"] = json!(l.split_revision(root));
+                }
                 context["splits"] = json!(
                     l.transactions
                         .iter()
@@ -601,7 +604,10 @@ pub async fn page(
                 context["draft"][key] = restored;
             }
         }
-        if let Some(rows) = p["splits"].as_object() {
+        if let Some(rows) = p["splits"].as_object()
+            && (p.s("split_revision").is_empty()
+                || p["split_revision"] == context["split_revision"])
+        {
             context["splits"] = json!(rows.values().collect::<Vec<_>>());
         }
     }
