@@ -46,7 +46,7 @@ document.addEventListener('click', async (event) => {
     try {
       if (!window.Plaid) await new Promise((resolve,reject) => { const script = document.createElement('script'); script.src='https://cdn.plaid.com/link/v2/stable/link-initialize.js'; script.onload=resolve; script.onerror=()=>reject(new Error('Could not load Plaid.')); document.head.appendChild(script); });
       const {link_token} = await request('/api/v1/plaid/link_token',{});
-      const handler = window.Plaid.create({token:link_token,onSuccess:async(public_token,metadata)=>{try {status.textContent='Saving your bank connection…';await request('/api/v1/plaid/exchange_public_token',{public_token,institution_id:metadata.institution?.institution_id,institution_name:metadata.institution?.name});window.location.assign('/');}catch(error){status.textContent=error.message;connect.disabled=false;}},onExit:(error)=>{status.textContent=error?.display_message||'Bank connection closed.';connect.disabled=false;handler.destroy();}});handler.open();
+      const handler = window.Plaid.create({token:link_token,onSuccess:async(public_token)=>{try {status.textContent='Saving your bank connection…';await request('/api/v1/plaid/exchange_public_token',{public_token});window.location.assign('/');}catch(error){status.textContent=error.message;connect.disabled=false;}},onExit:(error)=>{status.textContent=error?.display_message||'Bank connection closed.';connect.disabled=false;handler.destroy();}});handler.open();
     } catch(error) { status.textContent=error.message; connect.disabled=false; }
   }
 });

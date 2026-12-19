@@ -126,6 +126,18 @@ pub async fn enqueue(state: &AppState, user: i64, item: i64) -> Result<bool> {
     tx.commit().await?;
     Ok(inserted)
 }
+// Institution metadata is shared by multiple users. Only accept the bank's
+// identity from Plaid's authenticated accounts response, never the browser.
+fn institution_info<'a>(accounts: &'a Value, provider: &str) -> Result<(&'a str, &'a str)> {
+    let item = &accounts["item"];
+    let id = item.s("institution_id");
+    if id.is_empty() || item.s("item_id") != provider {
+        bail!("Plaid did not confirm the institution for this connection")
+    }
+    let name = item.s("institution_name").trim();
+    Ok((id, if name.is_empty() { id } else { name }))
+}
+
 pub async fn api(state: &AppState, user: i64, path: &str, p: &Value) -> Result<Response> {
     if path.ends_with("/link_token") {
         let products = std::env::var("PLAID_PRODUCTS").unwrap_or_else(|_| "transactions".into());
@@ -138,8 +150,8 @@ pub async fn api(state: &AppState, user: i64, path: &str, p: &Value) -> Result<R
         return Ok(Json(json!({"link_token":response["link_token"]})).into_response());
     }
     if path.ends_with("/exchange_public_token") {
-        if p.s("public_token").is_empty() || p.s("institution_id").is_empty() {
-            bail!("Public token and institution are required")
+        if p.s("public_token").is_empty() {
+            bail!("A public token is required")
         }
         let exchange = post(
             state,
@@ -153,6 +165,7 @@ pub async fn api(state: &AppState, user: i64, path: &str, p: &Value) -> Result<R
             bail!("Plaid returned an incomplete connection")
         }
         let accounts = post(state, "/accounts/get", json!({"access_token":token})).await?;
+        let (institution_id, institution_name) = institution_info(&accounts, provider)?;
         let mut tx = state.pool.begin().await?;
         sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
             .bind(user)
@@ -167,7 +180,7 @@ pub async fn api(state: &AppState, user: i64, path: &str, p: &Value) -> Result<R
         if existing.as_ref().is_some_and(|r| r.id("user_id") != user) {
             bail!("This bank connection is already linked to another user")
         }
-        let institution:i64=sqlx::query_scalar("INSERT INTO institutions(plaid_institution_id,name) VALUES($1,$2) ON CONFLICT(plaid_institution_id) DO UPDATE SET name=excluded.name,updated_at=now() RETURNING id").bind(p.s("institution_id")).bind(if p.s("institution_name").is_empty(){p.s("institution_id")}else{p.s("institution_name")}).fetch_one(&mut *tx).await?;
+        let institution:i64=sqlx::query_scalar("INSERT INTO institutions(plaid_institution_id,name) VALUES($1,$2) ON CONFLICT(plaid_institution_id) DO UPDATE SET name=excluded.name,updated_at=now() RETURNING id").bind(institution_id).bind(institution_name).fetch_one(&mut *tx).await?;
         let item=db::save(&mut tx,"plaid_items",user,existing.map(|r|r.id("id")),json!({"institution_id":institution,"plaid_item_id":provider,"access_token":encrypt(&state.encryption_key,token,&aad(user,provider))?,"status":"active"})).await?;
         let rows = accounts["accounts"]
             .as_array()
@@ -431,5 +444,27 @@ pub async fn worker(state: AppState) {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn institution_must_belong_to_the_exchanged_item() -> Result<()> {
+        let mut accounts = json!({"item":{"item_id":"bank-item","institution_id":"bank-id","institution_name":"Test bank"}});
+        assert_eq!(
+            institution_info(&accounts, "bank-item")?,
+            ("bank-id", "Test bank")
+        );
+        assert!(institution_info(&accounts, "different-item").is_err());
+        accounts["item"]["institution_name"] = Value::Null;
+        assert_eq!(
+            institution_info(&accounts, "bank-item")?,
+            ("bank-id", "bank-id")
+        );
+        accounts["item"]["institution_id"] = Value::Null;
+        assert!(institution_info(&accounts, "bank-item").is_err());
+        Ok(())
     }
 }

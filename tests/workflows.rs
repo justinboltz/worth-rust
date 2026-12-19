@@ -143,6 +143,16 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     let second: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email='second@example.test'")
         .fetch_one(&pool)
         .await?;
+    for invalid in [
+        "/transactions/new/split",
+        "/categories/new/expense_type",
+        "/budgets",
+        "/transaction_rules",
+        "/recurring",
+    ] {
+        let (status, _, _) = b.post(invalid, &[("_method", "delete")]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+    }
     let old_cookie = a.cookie.clone();
     let (status, _, _) = a
         .request(
@@ -318,6 +328,13 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
         .bind(user)
         .fetch_one(&pool)
         .await?;
+    let (status, _, _) = b
+        .post(
+            &format!("/my-assets/{asset}"),
+            &[("value", "100"), ("valued_on", "2026-11-02")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     a.save(
         &format!("/my-assets/{asset}"),
         &[("value", "260000"), ("valued_on", "2026-11-02")],
@@ -361,6 +378,12 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
         .bind(user)
         .fetch_one(&pool)
         .await?;
+    assert_eq!(
+        b.post(&format!("/recurring/{recurring}"), &[("_method", "DELETE")])
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     a.save(&format!("/recurring/{recurring}"), &[("status", "paused")])
         .await;
     a.save(

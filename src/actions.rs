@@ -14,6 +14,10 @@ use chrono::Months;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
+fn required_id(id: Option<i64>) -> Result<i64> {
+    id.ok_or_else(|| anyhow::anyhow!("Select an existing record"))
+}
+
 pub fn fields(p: &Value, name: &str) -> Value {
     if p[name].is_object() {
         p[name].clone()
@@ -285,7 +289,7 @@ async fn transactions(
         ));
     }
     if action == "split" {
-        let id = id.unwrap();
+        let id = required_id(id)?;
         let parent = db::owned(conn, "transactions", user, id).await?;
         if parent.id("parent_id") != 0 {
             bail!("A split cannot be split again")
@@ -345,7 +349,7 @@ async fn transactions(
         ));
     }
     if action == "unsplit" {
-        let id = id.unwrap();
+        let id = required_id(id)?;
         let t = db::owned(conn, "transactions", user, id).await?;
         if t.id("parent_id") != 0 {
             bail!("Choose the original transaction")
@@ -527,7 +531,7 @@ async fn categories(
     p: &Value,
 ) -> Result<Response> {
     if action == "expense_type" {
-        let category = id.unwrap();
+        let category = required_id(id)?;
         owned_category(l, category)?;
         let choice = p.s("expense_type");
         let existing = l.expenses.iter().find(|v| v.id("category_id") == category);
@@ -553,7 +557,7 @@ async fn categories(
         ));
     }
     if action == "merge" {
-        let source = id.unwrap();
+        let source = required_id(id)?;
         owned_category(l, source)?;
         let target = p.id("target_id");
         owned_category(l, target)?;
@@ -676,7 +680,7 @@ async fn rules(
     p: &Value,
 ) -> Result<Response> {
     if method == "DELETE" {
-        db::delete(conn, "transaction_rules", user, id.unwrap()).await?;
+        db::delete(conn, "transaction_rules", user, required_id(id)?).await?;
         return Ok(web::redirect(
             "/transaction_rules",
             "Rule removed; existing edits are preserved.",
@@ -751,7 +755,7 @@ async fn budgets(
     p: &Value,
 ) -> Result<Response> {
     if method == "DELETE" {
-        db::delete(conn, "budgets", user, id.unwrap()).await?;
+        db::delete(conn, "budgets", user, required_id(id)?).await?;
         return Ok(web::redirect("/budgets", "Budget removed."));
     }
     let mut b = if let Some(id) = id {
@@ -870,7 +874,7 @@ async fn recurring(
         return Ok(web::redirect("/recurring", "Suggestion restored."));
     }
     if method == "DELETE" {
-        let item = db::owned(conn, "recurring_items", user, id.unwrap()).await?;
+        let item = db::owned(conn, "recurring_items", user, required_id(id)?).await?;
         if !item.s("detection_key").is_empty()
             && !l
                 .dismissals
@@ -886,7 +890,7 @@ async fn recurring(
             )
             .await?;
         }
-        db::delete(conn, "recurring_items", user, id.unwrap()).await?;
+        db::delete(conn, "recurring_items", user, required_id(id)?).await?;
         return Ok(web::redirect(
             "/recurring",
             "Tracking stopped; recorded transactions are unchanged.",
