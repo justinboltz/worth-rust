@@ -856,6 +856,33 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     let updated = db::owned(&mut conn, "transactions", user, bank_id).await?;
     assert!(updated.flag("split_needs_review"));
     assert_eq!(updated.s("plaid_transaction_id"), "posted1");
+    // A separate connection to the same institution cannot take over an existing
+    // account or carry a manual split across items through a reused provider ID.
+    let other=db::save(&mut conn,"plaid_items",user,None,json!({"institution_id":institution,"plaid_item_id":"item-other","access_token":plaid::encrypt(&[42;32],"test-token",&format!("worth:plaid:{user}:item-other"))?,"status":"active"})).await?;
+    let mut other_account = json!({"account_id":"bank-checking","name":"Second","type":"depository","balances":{"current":20,"iso_currency_code":"USD"}});
+    assert!(
+        plaid::upsert_accounts(&mut conn, user, other.id("id"), &[other_account.clone()])
+            .await
+            .is_err()
+    );
+    other_account["account_id"] = json!("another");
+    plaid::upsert_accounts(&mut conn, user, other.id("id"), &[other_account]).await?;
+    let conflict = json!({"transaction_id":"posted1","account_id":"another","name":"Unrelated","date":"2026-11-03","amount":"12","iso_currency_code":"USD","pending":false});
+    assert!(
+        plaid::upsert_transactions(&mut conn, user, other.id("id"), &[conflict])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db::owned(&mut conn, "accounts", user, account)
+            .await?
+            .id("plaid_item_id"),
+        item.id("id")
+    );
+    assert_eq!(
+        db::owned(&mut conn, "transactions", user, bank_id).await?,
+        updated
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM transactions WHERE parent_id=$1")
             .bind(bank_id)

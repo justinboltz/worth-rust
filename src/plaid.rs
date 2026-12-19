@@ -180,6 +180,14 @@ pub async fn api(state: &AppState, user: i64, path: &str, p: &Value) -> Result<R
     }
     Ok((StatusCode::NOT_FOUND, Json(json!({"error":"not_found"}))).into_response())
 }
+fn bank_amount(value: &Value) -> Result<rust_decimal::Decimal> {
+    let raw = match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => bail!("Bank amount missing"),
+    };
+    domain::amount(&raw).map_err(|_| anyhow::anyhow!("Bank amount does not fit the ledger"))
+}
 pub async fn upsert_accounts(
     conn: &mut PgConnection,
     user: i64,
@@ -187,12 +195,23 @@ pub async fn upsert_accounts(
     rows: &[Value],
 ) -> Result<()> {
     for payload in rows {
-        let id: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM accounts WHERE user_id=$1 AND plaid_account_id=$2")
-                .bind(user)
-                .bind(payload.s("account_id"))
-                .fetch_optional(&mut *conn)
-                .await?;
+        if payload.s("account_id").trim().is_empty() || !payload["balances"].is_object() {
+            bail!("Incomplete bank account")
+        }
+        for field in ["available", "current", "limit"] {
+            let amount = &payload["balances"][field];
+            if !amount.is_null() {
+                bank_amount(amount)?;
+            }
+        }
+        let id: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM accounts WHERE user_id=$1 AND plaid_account_id=$2 AND plaid_item_id=$3",
+        )
+        .bind(user)
+        .bind(payload.s("account_id"))
+        .bind(item)
+        .fetch_optional(&mut *conn)
+        .await?;
         let b = &payload["balances"];
         let currency = if b.s("iso_currency_code").is_empty() {
             b["unofficial_currency_code"].clone()
@@ -215,6 +234,13 @@ pub async fn upsert_transactions(
 ) -> Result<()> {
     let rules = db::rows(conn, "transaction_rules", user).await?;
     for p in rows {
+        if p.s("transaction_id").trim().is_empty()
+            || domain::date(p.s("date")).is_err()
+            || !p["pending"].is_boolean()
+        {
+            bail!("Incomplete bank transaction")
+        }
+        let amount = bank_amount(&p["amount"])?;
         let account: i64 = sqlx::query_scalar(
             "SELECT id FROM accounts WHERE user_id=$1 AND plaid_item_id=$2 AND plaid_account_id=$3",
         )
@@ -224,10 +250,10 @@ pub async fn upsert_transactions(
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Bank transaction references an unavailable account"))?;
-        let existing:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(t) FROM transactions t WHERE user_id=$1 AND (plaid_transaction_id=$2 OR ($3<>'' AND plaid_transaction_id=$3)) ORDER BY (plaid_transaction_id=$2) DESC LIMIT 1").bind(user).bind(p.s("transaction_id")).bind(p.s("pending_transaction_id")).fetch_optional(&mut *conn).await?;
+        let existing:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(t) FROM transactions t WHERE user_id=$1 AND plaid_item_id=$4 AND (plaid_transaction_id=$2 OR ($3<>'' AND plaid_transaction_id=$3)) ORDER BY (plaid_transaction_id=$2) DESC LIMIT 1").bind(user).bind(p.s("transaction_id")).bind(p.s("pending_transaction_id")).bind(item).fetch_optional(&mut *conn).await?;
         let id = existing.as_ref().map(|t| t.id("id"));
         let mut t = existing.clone().unwrap_or_else(|| json!({"user_id":user}));
-        let changed_split = t.flag("is_split") && t.dec("amount") != p.dec("amount");
+        let changed_split = t.flag("is_split") && t.dec("amount") != amount;
         let currency = if !p.s("iso_currency_code").is_empty() {
             p["iso_currency_code"].clone()
         } else {
@@ -252,37 +278,23 @@ pub async fn upsert_transactions(
     }
     Ok(())
 }
-async fn run_job(state: &AppState, job: &Value) -> Result<Value> {
-    let item: Value = sqlx::query_scalar(
-        "SELECT to_jsonb(p) FROM plaid_items p WHERE id=$1 AND sync_request_token=$2",
-    )
-    .bind(job.id("plaid_item_id"))
-    .bind(job.s("request_token"))
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| anyhow::anyhow!("Refresh request superseded"))?;
-    let user = item.id("user_id");
-    let token = decrypt(
-        &state.encryption_key,
-        item.s("access_token"),
-        &aad(user, item.s("plaid_item_id")),
-    )?;
-    let accounts = post(state, "/accounts/get", json!({"access_token":token})).await?;
+// Gather a complete update before locking the user's ledger. On a provider
+// mutation the first set of pages is discarded, including its partial cursor.
+async fn collect_pages<F: Future<Output = Result<Value>> + Send>(
+    initial: &str,
+    mut fetch: impl FnMut(String) -> F,
+) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>, String)> {
     let mut attempt = 0;
-    let (added, modified, removed, cursor) = loop {
+    loop {
         attempt += 1;
-        let mut cursor = item.s("cursor").to_string();
+        let mut cursor = initial.to_string();
         let mut added = vec![];
         let mut modified = vec![];
         let mut removed = vec![];
         let mut retry = false;
         let mut pages = std::collections::HashSet::new();
         loop {
-            let mut body = json!({"access_token":token,"count":500});
-            if !cursor.is_empty() {
-                body["cursor"] = json!(cursor)
-            }
-            let response = match post(state, "/transactions/sync", body).await {
+            let response = match fetch(cursor.clone()).await {
                 Ok(v) => v,
                 Err(e)
                     if e.to_string()
@@ -311,18 +323,47 @@ async fn run_job(state: &AppState, job: &Value) -> Result<Value> {
             if cursor.is_empty() {
                 bail!("Plaid sync cursor missing")
             };
-            if !response.flag("has_more") {
+            if !response["has_more"]
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("Incomplete sync page"))?
+            {
                 break;
             }
-            if !pages.insert(cursor.clone()) || cursor == item.s("cursor") {
+            if !pages.insert(cursor.clone()) || cursor == initial {
                 bail!("Bank sync did not advance. Worth will retry later.")
             }
         }
         if retry {
             continue;
         }
-        break (added, modified, removed, cursor);
-    };
+        return Ok((added, modified, removed, cursor));
+    }
+}
+
+async fn run_job(state: &AppState, job: &Value) -> Result<Value> {
+    let item: Value = sqlx::query_scalar(
+        "SELECT to_jsonb(p) FROM plaid_items p WHERE id=$1 AND sync_request_token=$2",
+    )
+    .bind(job.id("plaid_item_id"))
+    .bind(job.s("request_token"))
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("Refresh request superseded"))?;
+    let user = item.id("user_id");
+    let token = decrypt(
+        &state.encryption_key,
+        item.s("access_token"),
+        &aad(user, item.s("plaid_item_id")),
+    )?;
+    let accounts = post(state, "/accounts/get", json!({"access_token":token})).await?;
+    let (added, modified, removed, cursor) = collect_pages(item.s("cursor"), |cursor: String| {
+        let mut body = json!({"access_token":token,"count":500});
+        if !cursor.is_empty() {
+            body["cursor"] = json!(cursor)
+        }
+        post(state, "/transactions/sync", body)
+    })
+    .await?;
     let mut tx = state.pool.begin().await?;
     sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
         .bind(user)
@@ -348,6 +389,9 @@ async fn run_job(state: &AppState, job: &Value) -> Result<Value> {
     upsert_transactions(&mut tx, user, item.id("id"), &added).await?;
     upsert_transactions(&mut tx, user, item.id("id"), &modified).await?;
     for r in &removed {
+        if r.s("transaction_id").trim().is_empty() {
+            bail!("Incomplete bank removal")
+        }
         let id:Option<i64>=sqlx::query_scalar("SELECT id FROM transactions WHERE user_id=$1 AND plaid_item_id=$2 AND plaid_transaction_id=$3").bind(user).bind(item.id("id")).bind(r.s("transaction_id")).fetch_optional(&mut *tx).await?;
         if let Some(id) = id {
             sqlx::query("DELETE FROM transactions WHERE user_id=$1 AND parent_id=$2")
@@ -524,6 +568,79 @@ mod tests {
             } else {
                 tx.rollback().await?
             }
+        }
+        Ok(())
+    }
+
+    fn page(next: &str, more: bool) -> Value {
+        json!({"added":[next], "modified":[],"removed":[],"next_cursor":next,"has_more":more})
+    }
+    #[tokio::test]
+    async fn provider_mutation_restarts_from_durable_cursor() -> Result<()> {
+        let mut calls = Vec::new();
+        let mut last = page("end", false);
+        last["modified"] = json!(["updated"]);
+        last["removed"] = json!(["deleted"]);
+        let mut responses = [
+            Ok(page("discard", true)),
+            Err(anyhow::anyhow!(
+                "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION"
+            )),
+            Ok(page("first", true)),
+            Ok(last),
+        ]
+        .into_iter();
+        let (added, modified, removed, next) = collect_pages("saved", |cursor: String| {
+            calls.push(cursor);
+            std::future::ready(responses.next().unwrap())
+        })
+        .await?;
+        assert_eq!(calls, ["saved", "discard", "saved", "first"]);
+        assert_eq!(added, [json!("first"), json!("end")]);
+        assert_eq!(modified, [json!("updated")]);
+        assert_eq!(removed, [json!("deleted")]);
+        assert_eq!(next, "end");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_stalled_sync_can_never_publish_a_cursor() {
+        for key in ["added", "removed", "modified", "next_cursor", "has_more"] {
+            let mut invalid = page("next", false);
+            invalid[key] = Value::Null;
+            assert!(
+                collect_pages("saved", |_| std::future::ready(Ok(invalid.clone())))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            collect_pages("saved", |_| std::future::ready(Ok(page("repeat", true))))
+                .await
+                .is_err()
+        );
+        let mut calls = 0;
+        let result = collect_pages("saved", |_| {
+            calls += 1;
+            std::future::ready(Err(anyhow::anyhow!(
+                "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION"
+            )))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn provider_amounts_must_fit_without_rounding() -> Result<()> {
+        assert_eq!(bank_amount(&json!(-23.4512))?, domain::amount("-23.4512")?);
+        for bad in [
+            Value::Null,
+            json!(false),
+            json!("invalid"),
+            json!("5.12345"),
+        ] {
+            assert!(bank_amount(&bad).is_err());
         }
         Ok(())
     }
