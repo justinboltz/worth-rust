@@ -38,7 +38,15 @@ rejects a `DATABASE_URL` whose database name does not start with `worth_rust_`.
 `bin/setup` generates a local encryption key and a private `.env`. For a remote
 PostgreSQL server, create your `worth_rust_*` database yourself, copy `.env.example`
 to `.env`, set `DATABASE_URL` and `WORTH_ENCRYPTION_KEY`, then use `bin/dev`.
-The app applies embedded SQL migrations at startup. Keep encrypted database backups and a
+By default the app applies embedded SQL migrations at startup. To keep schema
+ownership out of the web process, run `worth migrate` once per release with
+the migration owner's connection. Grant a dedicated unprivileged login access
+via [ops/runtime.sql](ops/runtime.sql) and start the web service with its own
+`DATABASE_URL` and `WORTH_AUTO_MIGRATE=false`. Run `worth check` with the runtime
+environment before routing traffic. It checks migration checksums, passkey
+domain and decryption of stored bank tokens and active encrypted imports using
+read-only queries, without starting a worker. Existing passkey accounts record
+their domain on their next successful verification. Keep encrypted database backups and a
 separately protected copy of the encryption key. Both are needed to recover bank tokens.
 
 To use Docker, generate `.env` first (`cp .env.example .env` and set an encryption

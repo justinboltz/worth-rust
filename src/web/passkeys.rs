@@ -236,6 +236,18 @@ async fn finish(
             .bind(json!(key)).bind(id).bind(result.cred_id().as_ref()).execute(&mut *tx).await?;
         "/"
     };
+    // Persist the RP only after verification, under the same account lock.
+    let rp = auth.get_allowed_origins()[0]
+        .domain()
+        .context("Missing passkey domain")?;
+    let bound = sqlx::query(
+        "UPDATE passkey_users SET rp_id=$1 WHERE user_id=$2 AND (rp_id IS NULL OR rp_id=$1)",
+    )
+    .bind(rp)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    ensure!(bound.rows_affected() == 1, "Passkey domain changed");
     let event = if purpose == "register" {
         "passkey_added"
     } else {

@@ -123,6 +123,7 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     url.set_path(&name);
     let pool = PgPool::connect(url.as_str()).await?;
     db::initialize(&pool).await?;
+    db::check_schema(&pool).await?;
     let state = AppState::new(pool.clone(), [42; 32], false)?;
     let app = web::router(state.clone());
     let mut a = Browser {
@@ -829,7 +830,7 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     // Plaid upserts preserve manual choices, tracking and splits when amounts change.
     let mut conn = pool.acquire().await?;
     let institution:i64=sqlx::query_scalar("INSERT INTO institutions(name,plaid_institution_id) VALUES('Test Bank','test') RETURNING id").fetch_one(&mut *conn).await?;
-    let item=db::save(&mut conn,"plaid_items",user,None,json!({"institution_id":institution,"plaid_item_id":"item-test","access_token":plaid::encrypt(&[42;32],"test-token","worth:plaid:1:item-test")?,"status":"active"})).await?;
+    let item=db::save(&mut conn,"plaid_items",user,None,json!({"institution_id":institution,"plaid_item_id":"item-test","access_token":plaid::encrypt(&[42;32],"test-token",&format!("worth:plaid:{user}:item-test"))?,"status":"active"})).await?;
     plaid::upsert_accounts(&mut conn,user,item.id("id"),&[json!({"account_id":"bank-checking","name":"Checking","type":"depository","balances":{"current":"500","iso_currency_code":"USD"}})]).await?;
     let account: i64 = sqlx::query_scalar(
         "SELECT id FROM accounts WHERE user_id=$1 AND plaid_account_id='bank-checking'",
@@ -1025,6 +1026,29 @@ async fn passkey_workflow(pool: &PgPool) -> Result<()> {
         .api("register/finish", reg.clone(), StatusCode::OK)
         .await;
     assert!(owner.get("/password/edit").await.contains("Passkey 1"));
+    state
+        .clone()
+        .with_origin(origin.as_str())?
+        .preflight()
+        .await?;
+    assert!(state.preflight().await.is_err());
+    assert!(
+        state
+            .clone()
+            .with_origin("https://elsewhere.example.test")?
+            .preflight()
+            .await
+            .is_err()
+    );
+    assert!(
+        AppState::new(pool.clone(), [77; 32], true)?
+            .with_origin(origin.as_str())?
+            .preflight()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("bank credential")
+    );
     owner
         .api("register/finish", reg, StatusCode::UNPROCESSABLE_ENTITY)
         .await;

@@ -1,6 +1,6 @@
 FROM rust:1.88-bookworm AS build
 WORKDIR /app
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
 COPY .cargo .cargo
 COPY src src
 COPY migrations migrations

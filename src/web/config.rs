@@ -93,6 +93,81 @@ impl Settings<'_> {
 
 impl AppState {
     pub async fn from_env() -> Result<Self> {
+        let state = Self::configured()?;
+        let migrate = flag(
+            optional("WORTH_AUTO_MIGRATE")?.as_deref(),
+            true,
+            "WORTH_AUTO_MIGRATE",
+        )?;
+        if migrate {
+            db::initialize(&state.pool).await?;
+        }
+        state.preflight().await?;
+        Ok(state)
+    }
+
+    /// Read-only checks before listening or starting the bank worker.
+    pub async fn preflight(&self) -> Result<()> {
+        db::check_schema(&self.pool).await?;
+        let rp = self
+            .webauthn
+            .as_ref()
+            .and_then(|auth| auth.get_allowed_origins()[0].domain());
+        let mismatch: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+              SELECT FROM passkey_users u JOIN passkeys p ON p.user_id=u.user_id
+              WHERE $1::text IS NULL OR u.rp_id<>$1)",
+        )
+        .bind(rp)
+        .fetch_one(&self.pool)
+        .await?;
+        ensure!(
+            !mismatch,
+            "Restore the WORTH_ORIGIN for the enrolled passkeys before starting Worth"
+        );
+        let items: Vec<(i64, String, String)> =
+            sqlx::query_as("SELECT user_id,plaid_item_id,access_token FROM plaid_items")
+                .fetch_all(&self.pool)
+                .await?;
+        for (owner, item, token) in items {
+            crate::protected::decrypt(
+                &self.encryption_key,
+                &token,
+                &crate::plaid::aad(owner, &item),
+            )
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Cannot open a bank credential. Verify the encryption key and backup."
+                )
+            })?;
+        }
+        // Do not load several decoded workbooks into memory at the same time.
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM import_batches WHERE imported_at IS NULL
+              AND preview_expires_at>now() AND settings->>'encrypted_source'='true'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for id in ids {
+            let row: Option<Value> = sqlx::query_scalar(
+                "SELECT to_jsonb(b) FROM import_batches b
+                WHERE id=$1 AND imported_at IS NULL AND preview_expires_at>now()",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(mut batch) = row {
+                crate::imports::open_preview(&mut batch, &self.encryption_key).map_err(|_| {
+                    anyhow::anyhow!(
+                        "Cannot open an active import. Verify the encryption key and backup."
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn configured() -> Result<Self> {
         let key = STANDARD
             .decode(
                 optional("WORTH_ENCRYPTION_KEY")?
@@ -119,7 +194,6 @@ impl AppState {
             )?,
         }
         .prepare(key)?;
-        db::initialize(&state.pool).await?;
         Ok(state)
     }
 }

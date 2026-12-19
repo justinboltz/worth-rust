@@ -105,9 +105,34 @@ pub async fn delete(conn: &mut PgConnection, table: &str, user: i64, id: i64) ->
     }
     Ok(())
 }
+static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
+
+/// Verify the exact embedded schema with SELECT privileges only.
+pub async fn check_schema(pool: &PgPool) -> Result<()> {
+    let applied: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as("SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await?;
+    if applied.len() != MIGRATIONS.iter().count()
+        || applied
+            .iter()
+            .zip(MIGRATIONS.iter())
+            .any(|((version, success, checksum), m)| {
+                !success || *version != m.version || checksum.as_slice() != m.checksum.as_ref()
+            })
+    {
+        bail!("Worth schema differs from this binary. Check migration history before starting.")
+    }
+    Ok(())
+}
+
 pub async fn initialize(pool: &PgPool) -> Result<()> {
-    sqlx::migrate!().run(pool).await?;
-    let mut conn = pool.acquire().await?;
+    MIGRATIONS.run(pool).await?;
+    let mut conn = pool.begin().await?;
+    // Another replica can finish migrations and reach seed setup concurrently.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('worth:seed_categories'))")
+        .execute(&mut *conn)
+        .await?;
     let seeds = [
         (
             "Income",
@@ -149,6 +174,7 @@ pub async fn initialize(pool: &PgPool) -> Result<()> {
             seed_category(&mut conn, child, Some(parent)).await?;
         }
     }
+    conn.commit().await?;
     Ok(())
 }
 async fn seed_category(conn: &mut PgConnection, name: &str, parent: Option<i64>) -> Result<i64> {

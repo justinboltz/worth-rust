@@ -8,6 +8,21 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "worth=info,tower_http=info".into()),
         )
         .init();
+    let mut args = std::env::args().skip(1);
+    if let Some(command) = args.next() {
+        anyhow::ensure!(
+            matches!(command.as_str(), "migrate" | "check") && args.next().is_none(),
+            "Usage: worth [check|migrate]"
+        );
+        let state = worth::web::AppState::configured()?;
+        if command == "migrate" {
+            worth::db::initialize(&state.pool).await?;
+        }
+        state.preflight().await?;
+        tracing::info!("Worth preflight passed");
+        state.pool.close().await;
+        return Ok(());
+    }
     let state = worth::web::AppState::from_env().await?;
     let bind = std::env::var("BIND_ADDRESS").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(&bind)

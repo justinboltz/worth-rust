@@ -13,7 +13,7 @@ use axum::{
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
-fn aad(user: i64, item: &str) -> String {
+pub(crate) fn aad(user: i64, item: &str) -> String {
     format!("worth:plaid:{user}:{item}")
 }
 async fn post(state: &AppState, path: &str, mut body: Value) -> Result<Value> {

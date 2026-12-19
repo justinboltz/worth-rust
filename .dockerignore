@@ -6,3 +6,7 @@ android
 tmp
 backups
 *.dump
+*.dump.gpg
+*.pem
+*.key
+*.asc
