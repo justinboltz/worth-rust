@@ -262,6 +262,14 @@ async fn transactions(
             );
         }
         if attrs.get("transfer").is_some() || attrs.get("card_payment").is_some() {
+            if attrs.flag("transfer") && attrs.flag("card_payment") {
+                bail!("Choose either transfer or credit-card payment")
+            }
+            if attrs.flag("transfer") {
+                attrs["card_payment"] = json!(false);
+            } else if attrs.flag("card_payment") {
+                attrs["transfer"] = json!(false);
+            }
             merge(
                 &mut attrs,
                 json!({"classification_override":true,"classification_origin":"manual","classification_reason":"Your bulk cash-flow classification","matched_transaction_id":null,"suggested_classification":null,"suggestion_reason":null}),
@@ -411,8 +419,9 @@ async fn transactions(
             json!({"category_id":null,"category_locked":false,"category_origin":null,"category_reason":null,"suggested_category_id":null,"category_suggestion_reason":null}),
         );
     }
-    if !fields.s("classification_choice").is_empty() {
-        let choice = fields.s("classification_choice");
+    // Browsers submit the selected option even when the user only changed a note.
+    let choice = fields.s("classification_choice");
+    if !choice.is_empty() && choice != domain::classification_choice(&t) {
         if !["automatic", "regular", "transfer", "card_payment"].contains(&choice) {
             bail!("Choose a valid classification")
         };

@@ -179,6 +179,8 @@ pub async fn page(
                     "Add transaction"
                 });
                 context["draft"] = draft;
+                context["draft"]["classification_choice"] =
+                    json!(domain::classification_choice(&context["draft"]));
             } else {
                 let rows = match l.search(p) {
                     Ok(rows) => rows,

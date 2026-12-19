@@ -133,6 +133,17 @@ pub fn merchant_key(t: &Value) -> Option<String> {
 pub fn excluded(t: &Value) -> bool {
     FLAGS.iter().any(|k| t.flag(k))
 }
+pub fn classification_choice(t: &Value) -> &'static str {
+    if !t.flag("classification_override") {
+        "automatic"
+    } else if t.flag("card_payment") {
+        "card_payment"
+    } else if t.flag("transfer") {
+        "transfer"
+    } else {
+        "regular"
+    }
+}
 pub fn rule_matches(rule: &Value, t: &Value) -> bool {
     if rule.id("user_id") != t.id("user_id") {
         return false;
@@ -185,7 +196,8 @@ pub fn apply_rule(rule: &Value, t: &mut Value) {
         t["matched_transaction_id"] = Value::Null;
         t["suggested_classification"] = Value::Null;
         t["suggestion_reason"] = Value::Null;
-        t[rule.s("kind")] = json!(true);
+        t["transfer"] = json!(rule.s("kind") == "transfer");
+        t["card_payment"] = json!(rule.s("kind") == "card_payment");
     }
     if rule.s("kind") == "hidden" {
         t["hidden"] = json!(true)

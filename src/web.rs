@@ -68,12 +68,13 @@ impl AppState {
             if v.is_none() || v.is_undefined() {
                 return "Unavailable".to_string();
             }
-            let n = v
-                .to_string()
-                .parse::<rust_decimal::Decimal>()
-                .unwrap_or_default()
-                .round_dp(2);
-            let text = format!("{:.2}", n.abs());
+            let Ok(n) = v.to_string().parse::<rust_decimal::Decimal>() else {
+                return "Unavailable".to_string();
+            };
+            // A split must add up to all four ledger digits. Keep cents on
+            // ordinary amounts and show additional digits only when needed.
+            let n = n.round_dp(4).normalize();
+            let text = format!("{:.*}", n.scale().max(2) as usize, n.abs());
             let (whole, fraction) = text.split_once('.').unwrap_or((&text, "00"));
             let mut grouped = String::new();
             for (i, c) in whole.chars().enumerate() {

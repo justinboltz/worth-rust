@@ -65,6 +65,17 @@ fn csv_duplicate_check_uses_posted_date_amount_and_currency_and_skips_split_line
     assert!(!preview["rows"][0].flag("existing"));
 }
 #[test]
+fn changing_rule_kind_replaces_the_previous_cash_flow_classification() {
+    let mut row = t(1, "Card payment", "10", "2026-02-01");
+    let mut rule = json!({"user_id":1,"description_operator":"contains","match_text":"Card","kind":"transfer"});
+    domain::apply_rule(&rule, &mut row);
+    assert!(row.flag("transfer"));
+    rule["kind"] = json!("card_payment");
+    domain::apply_rule(&rule, &mut row);
+    assert!(row.flag("card_payment") && !row.flag("transfer"));
+}
+
+#[test]
 fn splits_inherit_parent_exclusions() {
     let mut parent = t(1, "Purchase", "100", "2026-11-01");
     parent["is_split"] = json!(true);

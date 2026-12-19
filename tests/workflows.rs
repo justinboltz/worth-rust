@@ -245,6 +245,8 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
         children,
         [domain::amount("60.2501")?, domain::amount("39.9999")?]
     );
+    let statement = a.get("/transactions").await;
+    assert!(statement.contains("$60.2501") && statement.contains("$39.9999"));
     assert_eq!(
         l.report(
             domain::date("2026-11-01")?,
@@ -473,6 +475,55 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
         .unwrap();
     assert!(debt.flag("net_worth_excluded"));
     assert_eq!(debt.s("account_type"), "loan");
+    let imported = l
+        .transactions
+        .iter()
+        .find(|t| {
+            t.s("source") == "import"
+                && t.s("classification_origin") == "import"
+                && t.flag("transfer")
+        })
+        .unwrap();
+    let path = format!("/transactions/{}", imported.id("id"));
+    a.save(
+        &path,
+        &[
+            ("notes", "Keep original source"),
+            ("classification_choice", "transfer"),
+        ],
+    )
+    .await;
+    let edited = db::owned(&mut conn, "transactions", user, imported.id("id")).await?;
+    assert_eq!(edited.s("classification_origin"), "import");
+    assert_eq!(
+        edited.s("classification_reason"),
+        imported.s("classification_reason")
+    );
+    a.save(&path, &[("classification_choice", "regular")]).await;
+    let edited = db::owned(&mut conn, "transactions", user, imported.id("id")).await?;
+    assert_eq!(edited.s("classification_origin"), "manual");
+    assert!(!edited.flag("transfer"));
+    let row_id = imported.id("id").to_string();
+    for flag in ["transfer", "card_payment"] {
+        a.save(
+            "/transactions/bulk_update",
+            &[("ids[]", &row_id), (&format!("bulk[{flag}]"), "1")],
+        )
+        .await;
+    }
+    let (status, _, _) = a
+        .post(
+            "/transactions/bulk_update",
+            &[
+                ("ids[]", &row_id),
+                ("bulk[transfer]", "1"),
+                ("bulk[card_payment]", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let edited = db::owned(&mut conn, "transactions", user, imported.id("id")).await?;
+    assert!(edited.flag("card_payment") && !edited.flag("transfer"));
     let batch=db::save(&mut conn,"import_batches",user,None,json!({"csv_text":workbook.to_string(),"settings":{"format":"tiller","currency":"USD","include_duplicates":"1"}})).await?;
     let preview = imports::tiller_preview(&mut conn, &batch, &l).await?;
     assert_eq!(preview["summary"].id("already_imported"), 4);
