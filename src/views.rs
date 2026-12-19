@@ -650,7 +650,11 @@ fn export(rows: &[Value]) -> Result<Response> {
             } else {
                 v.to_string()
             };
-            if *k != "amount" && s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            if *k != "amount"
+                && (s.starts_with(['\t', '\r', '\n'])
+                    || s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                        .starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠']))
+            {
                 format!("'{s}")
             } else {
                 s
@@ -722,7 +726,7 @@ mod tests {
         let rows = (0..115)
             .map(|i| {
                 json!({
-                    "name":format!("=Test, {i}"), "amount":"-2.1234", "notes":"line one\nline two"
+                    "name":format!("=Test, {i}"),"account_name":" \t+Example","tags":"\u{feff} @Example", "amount":"-2.1234", "notes":"line one\nline two"
                 })
             })
             .collect::<Vec<_>>();
@@ -748,6 +752,8 @@ mod tests {
             for (i, record) in records.iter().enumerate() {
                 assert_eq!(&record[1], format!("'=Test, {i}"));
                 assert_eq!(&record[2], "-2.1234");
+                assert_eq!(&record[5], "' \t+Example");
+                assert_eq!(&record[7], "'\u{feff} @Example");
                 assert_eq!(&record[6], "line one\nline two");
             }
         }

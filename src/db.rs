@@ -29,6 +29,8 @@ pub async fn owned(conn: &mut PgConnection, table: &str, user: i64, id: i64) -> 
     columns(table)?;
     let predicate = if table == "categories" {
         "(user_id = $1 OR system = true)"
+    } else if table == "import_batches" {
+        "user_id=$1 AND (imported_at IS NOT NULL OR preview_expires_at IS NULL OR preview_expires_at>now())"
     } else {
         "user_id = $1"
     };
@@ -158,4 +160,16 @@ async fn seed_category(conn: &mut PgConnection, name: &str, parent: Option<i64>)
     .bind(parent)
     .fetch_one(conn)
     .await?)
+}
+
+pub async fn cleanup_expired(pool: &PgPool) -> Result<()> {
+    for query in [
+        "DELETE FROM passkey_challenges WHERE expires_at<=now()",
+        "DELETE FROM auth_attempts WHERE reset_at<=now()",
+        "DELETE FROM web_sessions WHERE expires_at<=now() OR last_seen_at<=now()-interval '1 hour'",
+        "DELETE FROM import_batches WHERE imported_at IS NULL AND preview_expires_at<=now()",
+    ] {
+        sqlx::query(query).execute(pool).await?;
+    }
+    Ok(())
 }

@@ -74,6 +74,7 @@
     "csv_text",
     "settings",
     "imported_at",
+    "preview_expires_at",
     "created_at",
     "updated_at"
   ],

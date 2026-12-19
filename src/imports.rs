@@ -79,7 +79,23 @@ fn parse_date(s: &str, epoch: NaiveDate) -> Result<NaiveDate> {
     }
     Ok(date)
 }
+// Limit decoded values too. A worksheet may repeatedly reference a single shared string.
+const MAX_COLUMNS: usize = 512;
+const MAX_CELL_BYTES: usize = 128 * 1024;
+const MAX_ROWS: usize = 60_000;
+fn parse_xml(xml: &str) -> Result<roxmltree::Document<'_>> {
+    Ok(roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            nodes_limit: 3_000_000,
+            allow_dtd: false,
+            ..Default::default()
+        },
+    )?)
+}
 struct Workbook {
+    remaining_text: usize,
+    remaining_cells: usize,
     archive: zip::ZipArchive<Cursor<Vec<u8>>>,
     sheets: HashMap<String, String>,
     strings: Vec<String>,
@@ -119,13 +135,15 @@ impl Workbook {
             bail!("Workbook is too large when expanded")
         }
         let mut book = Self {
+            remaining_text: 96 * 1024 * 1024,
+            remaining_cells: 1_500_000,
             archive,
             sheets: HashMap::new(),
             strings: vec![],
             epoch: domain::date("1899-12-30")?,
         };
         let xml = book.xml("xl/workbook.xml")?;
-        let doc = roxmltree::Document::parse(&xml)?;
+        let doc = parse_xml(&xml)?;
         if doc
             .descendants()
             .find(|n| n.has_tag_name("workbookPr"))
@@ -135,7 +153,7 @@ impl Workbook {
             book.epoch = domain::date("1904-01-01")?
         }
         let rels = book.xml("xl/_rels/workbook.xml.rels")?;
-        let rels = roxmltree::Document::parse(&rels)?;
+        let rels = parse_xml(&rels)?;
         for sheet in doc.descendants().filter(|n| n.has_tag_name("sheet")) {
             let id = sheet
                 .attributes()
@@ -176,7 +194,7 @@ impl Workbook {
         }
         if book.archive.by_name("xl/sharedStrings.xml").is_ok() {
             let xml = book.xml("xl/sharedStrings.xml")?;
-            let doc = roxmltree::Document::parse(&xml)?;
+            let doc = parse_xml(&xml)?;
             book.strings = doc
                 .descendants()
                 .filter(|n| n.has_tag_name("si"))
@@ -197,14 +215,14 @@ impl Workbook {
             .ok_or_else(|| anyhow::anyhow!("Workbook is missing the {name} sheet"))?
             .clone();
         let xml = self.xml(&path)?;
-        let doc = roxmltree::Document::parse(&xml)?;
+        let doc = parse_xml(&xml)?;
         let rows = doc
             .descendants()
             .filter(|n| {
                 n.has_tag_name("row") && n.parent().is_some_and(|p| p.has_tag_name("sheetData"))
             })
             .collect::<Vec<_>>();
-        if rows.len() > 60_000 {
+        if rows.len() > MAX_ROWS {
             bail!("{name} has too many rows")
         };
         let mut headers = vec![];
@@ -217,7 +235,7 @@ impl Workbook {
                     .chars()
                     .take_while(|c| c.is_ascii_uppercase())
                     .collect::<String>();
-                if column.is_empty() {
+                if column.is_empty() || column.len() > 3 || cells.len() >= MAX_COLUMNS {
                     bail!("Invalid cell address in {name}")
                 };
                 let cached = cell
@@ -248,6 +266,13 @@ impl Workbook {
                         .collect::<String>(),
                     _ => cached.unwrap_or("").to_string(),
                 };
+                if value.len() > MAX_CELL_BYTES {
+                    bail!("A cell in {name} is too long")
+                }
+                self.remaining_text = self
+                    .remaining_text
+                    .checked_sub(value.len())
+                    .ok_or_else(|| anyhow::anyhow!("Workbook text is too large"))?;
                 cells.insert(column, value.trim().to_string());
             }
             if cells.values().all(|v| v.is_empty()) {
@@ -270,6 +295,9 @@ impl Workbook {
                         },
                     ));
                 }
+                if headers.iter().any(|(_, h)| h.len() > 1024) {
+                    bail!("A header in {name} is too long")
+                }
                 for r in required {
                     if !headers.iter().any(|(_, name)| name == r) {
                         bail!("{name} is missing column {r}")
@@ -277,6 +305,14 @@ impl Workbook {
                 }
                 continue;
             }
+            self.remaining_cells = self
+                .remaining_cells
+                .checked_sub(headers.len())
+                .ok_or_else(|| anyhow::anyhow!("Workbook has too many cells"))?;
+            self.remaining_text = self
+                .remaining_text
+                .checked_sub(headers.iter().map(|(_, h)| h.len()).sum::<usize>())
+                .ok_or_else(|| anyhow::anyhow!("Workbook text is too large"))?;
             let mut record =
                 json!({"_row":row.attribute("r").unwrap_or("0").parse::<i64>().unwrap_or(0)});
             let mut nonblank = false;
@@ -512,6 +548,9 @@ pub fn csv_preview(batch: &Value, l: &Ledger) -> Result<Value> {
             .trim_start_matches('\u{feff}')
             .as_bytes(),
     );
+    if reader.headers()?.len() > MAX_COLUMNS || reader.headers()?.iter().any(|h| h.len() > 1024) {
+        bail!("CSV has too many columns or an overly long header")
+    }
     let headers = reader
         .headers()?
         .iter()
@@ -582,6 +621,9 @@ pub fn csv_preview(batch: &Value, l: &Ledger) -> Result<Value> {
     }
     for (index, r) in reader.records().enumerate() {
         let r = r?;
+        if index >= MAX_ROWS || r.iter().any(|cell| cell.len() > MAX_CELL_BYTES) {
+            bail!("CSV exceeds 60,000 rows or contains a field over 128 KiB")
+        }
         if r.iter().all(|s| s.trim().is_empty()) {
             continue;
         }
@@ -1397,16 +1439,30 @@ pub async fn handle(state: &AppState, user: i64, path: &str, input: Input) -> Re
             .ok_or_else(|| anyhow::anyhow!("Choose a CSV or XLSX file"))?;
         let (text, settings) = if name.to_lowercase().ends_with(".xlsx") {
             let bytes = bytes.clone();
-            let data = tokio::task::spawn_blocking(move || read_tiller(bytes)).await??;
+            static WORKBOOK_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+            let slot = WORKBOOK_SLOT.try_acquire().map_err(|_| {
+                anyhow::anyhow!("Another workbook is processing. Try again shortly.")
+            })?;
+            let data = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                read_tiller(bytes)
+            })
+            .await??;
             (
                 data.to_string(),
                 json!({"format":"tiller","currency":"USD","include_duplicates":"1","source_filename":name.rsplit(['/', '\\']).next().unwrap_or(name)}),
             )
         } else {
+            if !name.to_ascii_lowercase().ends_with(".csv") {
+                bail!("Choose a CSV or XLSX file")
+            }
             if bytes.len() > 5 * 1024 * 1024 {
                 bail!("Use a UTF-8 CSV under 5 MB")
             };
             let text = String::from_utf8(bytes.clone())?;
+            if text.contains('\0') {
+                bail!("Choose a UTF-8 CSV file")
+            }
             let settings = if p.id("profile_id") != 0 {
                 db::owned(&mut tx, "import_profiles", user, p.id("profile_id")).await?["settings"]
                     .clone()
@@ -1476,6 +1532,21 @@ pub async fn handle(state: &AppState, user: i64, path: &str, input: Input) -> Re
 mod tests {
     use super::*;
 
+    #[test]
+    fn decoded_workbook_and_csv_limits() -> Result<()> {
+        let mut book = Workbook::open(include_bytes!("../tests/fixtures/tiller.xlsx").to_vec())?;
+        book.remaining_text = 1;
+        assert!(book.table("Transactions", &[]).is_err());
+        let mut book = Workbook::open(include_bytes!("../tests/fixtures/tiller.xlsx").to_vec())?;
+        book.remaining_cells = 1;
+        assert!(book.table("Transactions", &[]).is_err());
+        let csv = format!(
+            "Date,Description,Amount\n2026-01-01,{},1.00",
+            "a".repeat(MAX_CELL_BYTES + 1)
+        );
+        assert!(csv_preview(&json!({"csv_text":csv}), &Ledger::default()).is_err());
+        Ok(())
+    }
     #[test]
     fn money_validates_grouping_before_removing_separators() {
         for (raw, expected) in [

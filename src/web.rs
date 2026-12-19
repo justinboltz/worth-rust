@@ -164,18 +164,42 @@ fn insert_param(value: &mut Value, parts: &[&str], text: Value) {
         .or_insert(Value::Null);
     insert_param(next, &parts[1..], text)
 }
-pub fn parse_pairs(raw: &str) -> Value {
-    let mut value = json!({});
-    for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
-        let normalized = k.replace(']', "");
-        let parts = normalized.split('[').collect::<Vec<_>>();
-        insert_param(&mut value, &parts, json!(v))
+fn add_field(params: &mut Value, key: &str, text: &str) -> Result<()> {
+    let normalized = key.replace(']', "");
+    let parts = normalized.split('[').take(9).collect::<Vec<_>>();
+    if parts[0].is_empty() || parts.len() > 8 || key.len() > 1024 {
+        bail!("Invalid form field")
     }
-    value
+    insert_param(params, &parts, json!(text));
+    Ok(())
+}
+
+fn parse_pairs(raw: &str) -> Result<Value> {
+    let mut value = json!({});
+    for (i, (k, v)) in url::form_urlencoded::parse(raw.as_bytes()).enumerate() {
+        if i >= 60_000 {
+            bail!("Too many fields")
+        }
+        add_field(&mut value, &k, &v)?;
+    }
+    Ok(value)
 }
 async fn input(req: Request) -> Result<Input> {
     let query = req.uri().query().unwrap_or("").to_string();
-    let mut params = parse_pairs(&query);
+    let mut params = parse_pairs(&query)?;
+    if let Some(map) = params.as_object_mut() {
+        for field in [
+            "authenticity_token",
+            "password",
+            "current_password",
+            "password_confirmation",
+            "credential",
+            "public_token",
+            "user",
+        ] {
+            map.remove(field);
+        }
+    }
     let mut uploads = HashMap::new();
     let content = req
         .headers()
@@ -184,39 +208,50 @@ async fn input(req: Request) -> Result<Input> {
         .unwrap_or("")
         .to_string();
     if content.starts_with("multipart/form-data") {
+        if req.method() != axum::http::Method::POST
+            || req.uri().path().trim_end_matches('/') != "/imports"
+        {
+            bail!("Uploads are only available on the import form")
+        }
         let mut form = Multipart::from_request(req, &())
             .await
             .map_err(|_| anyhow::anyhow!("Invalid upload"))?;
+        let mut fields = 0;
         while let Some(field) = form.next_field().await? {
+            fields += 1;
+            if fields > 16 {
+                bail!("Too many upload fields")
+            }
             let name = field.name().unwrap_or("").to_string();
             let filename = field.file_name().map(str::to_owned);
+            if filename.is_some() && (name != "file" || !uploads.is_empty()) {
+                bail!("Choose a single file")
+            }
             let bytes = field.bytes().await?;
             if let Some(filename) = filename {
                 if !bytes.is_empty() {
                     uploads.insert(name, (filename, bytes.to_vec()));
                 }
             } else {
-                let text = String::from_utf8(bytes.to_vec())?;
-                let normalized = name.replace(']', "");
-                insert_param(
-                    &mut params,
-                    &normalized.split('[').collect::<Vec<_>>(),
-                    json!(text),
-                );
+                if bytes.len() > 8192 {
+                    bail!("Invalid upload field")
+                }
+                add_field(&mut params, &name, std::str::from_utf8(&bytes)?)?;
             }
         }
     } else {
-        let bytes = to_bytes(req.into_body(), 26 * 1024 * 1024).await?;
+        let bytes = to_bytes(req.into_body(), 2 * 1024 * 1024).await?;
         if !bytes.is_empty() {
             let body = if content.starts_with("application/json") {
                 serde_json::from_slice::<Value>(&bytes)?
             } else {
-                parse_pairs(std::str::from_utf8(&bytes)?)
+                parse_pairs(std::str::from_utf8(&bytes)?)?
             };
-            if let Some(map) = body.as_object() {
-                for (k, v) in map {
-                    params[k] = v.clone()
-                }
+            let Value::Object(map) = body else {
+                bail!("Expected form fields")
+            };
+            for (k, v) in map {
+                params[k] = v;
             }
         }
     }
@@ -358,6 +393,9 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
                 .into_response();
         }
     };
+    if session.user.is_none() && path == "/imports" && !is_get {
+        return Redirect::to("/sign_in").into_response();
+    }
     let input = match input(req).await {
         Ok(v) => v,
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid request or upload").into_response(),
@@ -593,4 +631,28 @@ pub async fn change_password(
         "/",
         "Password changed; other sessions have been signed out.",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_forms_keep_normal_arrays_and_require_object_bodies() -> Result<()> {
+        assert_eq!(
+            parse_pairs("ids[]=7&ids[]=8&splits[0][name]=Rent")?,
+            json!({"ids":["7","8"],"splits":{"0":{"name":"Rent"}}})
+        );
+        assert!(parse_pairs("a[b][c][d][e][f][g][h][i]=1").is_err());
+        assert!(parse_pairs("[]=absent").is_err());
+        let req = Request::post("/sign_in?password=ignored&authenticity_token=ignored")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from("{}"))?;
+        assert_eq!(input(req).await?.params, json!({}));
+        let req = Request::post("/sign_in")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from("[]"))?;
+        assert!(input(req).await.is_err());
+        Ok(())
+    }
 }

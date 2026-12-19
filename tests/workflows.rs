@@ -401,7 +401,37 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
         json!({"csv_text":include_str!("fixtures/mint.csv"),"settings":{"currency":"USD"}}),
     )
     .await?;
+    let expired = db::save(
+        &mut conn,
+        "import_batches",
+        user,
+        None,
+        json!({"csv_text":"synthetic","settings":{},"preview_expires_at":"2020-01-01T00:00:00Z"}),
+    )
+    .await?;
+    assert!(
+        db::owned(&mut conn, "import_batches", user, expired.id("id"))
+            .await
+            .is_err()
+    );
+    db::cleanup_expired(&pool).await?;
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM import_batches WHERE id=$1)")
+            .bind(expired.id("id"))
+            .fetch_one(&pool)
+            .await?
+    );
     drop(conn);
+    let import_path = format!("/imports/{}", batch.id("id"));
+    let (status, other, _) = b.request("GET", &import_path, String::new(), "").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!other.contains("weekly") && !other.contains("Payroll"));
+    assert_eq!(
+        b.post(&import_path, &[("commit_import", "1")]).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let export = b.get("/transactions.csv").await;
+    assert!(!export.contains("Coffee shop"));
     a.save(
         &format!("/imports/{}", batch.id("id")),
         &[

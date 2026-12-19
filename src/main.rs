@@ -14,6 +14,16 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("binding Worth server")?;
     tracing::info!(%bind, "Worth is ready");
+    let pool = state.pool.clone();
+    let cleanup = tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(900));
+        loop {
+            timer.tick().await;
+            if worth::db::cleanup_expired(&pool).await.is_err() {
+                tracing::warn!("Could not clear expired sessions and previews");
+            }
+        }
+    });
     let worker = tokio::spawn(worth::plaid::worker(state.clone()));
     axum::serve(listener, worth::web::router(state))
         .with_graceful_shutdown(async {
@@ -21,5 +31,6 @@ async fn main() -> anyhow::Result<()> {
         })
         .await?;
     worker.abort();
+    cleanup.abort();
     Ok(())
 }
