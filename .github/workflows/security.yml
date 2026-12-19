@@ -1,0 +1,23 @@
+name: Dependency review
+on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - bin/audit-dependencies
+      - .github/workflows/security.yml
+  schedule:
+    - cron: '21 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rustsec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install RustSec scanner
+        run: cargo +stable install cargo-audit --version 0.23.0 --locked
+      - name: Review locked dependencies and check the Linux production tree
+        run: bin/audit-dependencies

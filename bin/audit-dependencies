@@ -1,0 +1,44 @@
+#!/usr/bin/env ruby
+# Report all RustSec findings. A production dependency or tool failure fails
+# the release check. Use --lockfile to gate every locked advisory as well.
+require "json"
+require "open3"
+require "set"
+
+strict = ARGV.delete("--lockfile")
+abort "Usage: bin/audit-dependencies [--lockfile]" unless ARGV.empty?
+Dir.chdir(File.expand_path("..", __dir__))
+cmd = %w[cargo audit --json]
+if ENV.key?("WORTH_ADVISORY_DB")
+  cmd.concat(["--db", ENV.fetch("WORTH_ADVISORY_DB"), "--no-fetch"])
+end
+report, status = Open3.capture2(*cmd)
+audit = JSON.parse(report)
+vulnerable = audit.fetch("vulnerabilities").fetch("list")
+abort "RustSec scan failed" unless status.success? || (status.exitstatus == 1 && vulnerable.any?)
+database = audit.fetch("database")
+revision = database["last-commit"]
+if !revision && ENV.key?("WORTH_ADVISORY_DB")
+  value, read = Open3.capture2("git", "-C", ENV.fetch("WORTH_ADVISORY_DB"), "rev-parse", "HEAD")
+  revision = value.strip if read.success?
+end
+abort "Could not verify the advisory database" unless database.fetch("advisory-count").positive? && revision
+puts "Advisory revision #{revision}"
+tree, built = Open3.capture2("cargo", "tree", "--locked", "--edges", "normal,build",
+                           "--prefix", "none", "--format", "{p}")
+abort "Could not resolve the release tree" unless built.success?
+active = tree.lines.filter_map { |line| line.match(/\A(\S+) v(\S+)/)&.captures }.to_set
+abort "Empty release tree" if active.empty?
+blockers = 0
+{"vulnerability" => vulnerable}.merge(audit.fetch("warnings")).each do |kind, items|
+  items.each do |finding|
+    package = finding.fetch("package").values_at("name", "version")
+    id = finding["advisory"]&.fetch("id") || kind
+    compiled = active.include?(package)
+    scope = compiled ? "release or build" : "lockfile only"
+    puts "#{kind}  #{id}  #{package.join(" ")}  (#{scope})"
+    blockers += 1 if kind == "vulnerability" && (compiled || strict)
+  end
+end
+abort "#{blockers} blocking advisory findings" if blockers.positive?
+puts "No blocking vulnerabilities in the selected dependency scope."
