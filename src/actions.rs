@@ -283,10 +283,20 @@ async fn transactions(
             db::save(conn, "transactions", user, Some(id), attrs.clone()).await?;
         }
         domain::refresh(conn, user).await?;
-        return Ok(web::redirect(
-            "/transactions",
-            "Selected transactions updated.",
-        ));
+        let mut return_to = String::from("/transactions");
+        if p["bulk"].is_object() && p.s("duplicate_review") != "1" {
+            let mut query = web::transaction_query(p);
+            if p.id("page") > 1 {
+                query = url::form_urlencoded::Serializer::new(query)
+                    .append_pair("page", &p.id("page").to_string())
+                    .finish();
+            }
+            if !query.is_empty() {
+                return_to.push('?');
+                return_to.push_str(&query);
+            }
+        }
+        return Ok(web::redirect(&return_to, "Selected transactions updated."));
     }
     if matches!(action, "split" | "unsplit") {
         let id = required_id(id)?;

@@ -246,6 +246,38 @@ async fn complete_workflows_and_user_isolation() -> Result<()> {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!bulk_error.contains("authenticity_token="));
     assert!(bulk_error.contains(r#"aria-label="Select Market" checked"#));
+    let (status, conflict, _) = a
+        .post(
+            "/transactions/bulk_update?q=Market&source=manual&page=1",
+            &[
+                ("ids[]", &selected),
+                ("bulk[transfer]", "1"),
+                ("bulk[card_payment]", "1"),
+                ("bulk[hidden]", "0"),
+                ("bulk[expense_type]", "fixed"),
+                ("bulk[tags]", "Trial group"),
+                ("bulk[category_id]", "uncategorized"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(conflict.contains(r#"bulk_update?q=Market&amp;source=manual&amp;page=1"#));
+    assert!(conflict.contains(r#"class="bulk-editor" open"#));
+    assert!(conflict.contains(r#"aria-label="Select Market" checked"#));
+    assert!(conflict.contains(r#"value="Trial group""#));
+    assert!(conflict.contains(r#"value="uncategorized" selected"#));
+    assert!(conflict.contains("<option selected>fixed</option>"));
+    assert_eq!(conflict.matches(r#"value="1" selected>Yes"#).count(), 2);
+    assert!(conflict.contains(r#"value="0" selected>No"#));
+    assert!(!conflict.contains("authenticity_token="));
+    assert!(!conflict.contains("Trial+group"));
+    let location = a
+        .save(
+            "/transactions/bulk_update?q=Market&source=manual&page=2",
+            &[("ids[]", &selected), ("bulk[hidden]", "0")],
+        )
+        .await;
+    assert!(location.starts_with("/transactions?q=Market&source=manual&page=2&notice="));
     let single = a.get("/transactions?q=Market&source=manual&tag=food&min_amount=100&max_amount=125&reportable=1").await;
     assert!(single.contains("<h2>1 transaction</h2>"));
     assert!(single.contains(r#"/transactions.csv?q=Market&amp;source=manual&amp;tag=food&amp;min_amount=100&amp;max_amount=125&amp;reportable=1"#));

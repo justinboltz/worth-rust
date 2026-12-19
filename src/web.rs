@@ -560,6 +560,38 @@ pub fn escape(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
+// Keep edits, protected fields and selection IDs out of export, paging and return URLs.
+pub(crate) fn transaction_query(p: &Value) -> String {
+    let filters = [
+        "q",
+        "from",
+        "to",
+        "account_id",
+        "category_id",
+        "currency",
+        "source",
+        "source_account_name",
+        "tag",
+        "min_amount",
+        "max_amount",
+        "flow",
+        "flag",
+        "expense_type",
+        "reportable",
+        "sort",
+        "direction",
+        "per_page",
+    ];
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(filters.into_iter().filter_map(|key| {
+            p[key]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(|value| (key, value))
+        }))
+        .finish()
+}
+
 pub fn redirect(path: &str, note: &str) -> Response {
     let separator = if path.contains('?') { '&' } else { '?' };
     let query = url::form_urlencoded::Serializer::new(String::new())
