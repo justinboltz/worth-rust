@@ -528,13 +528,21 @@ pub fn read_tiller(bytes: Vec<u8>) -> Result<Value> {
         }
     }
     if missing > 0 {
-        warnings.push(format!("{missing} older transactions have no Tiller ID. Unchanged rows will be recognized on reimport."))
+        let subject = if missing == 1 {
+            "transaction has"
+        } else {
+            "transactions have"
+        };
+        warnings.push(format!(
+            "{missing} older {subject} no Tiller ID. Unchanged rows will be recognized on reimport."
+        ))
     }
     let rules = reader.optional("AutoCat", &["Category", "Description Contains"])?;
     if !rules.is_empty() {
         warnings.push(format!(
-            "{} AutoCat rules retained for reference; recreate desired rules in Worth.",
-            rules.len()
+            "{} AutoCat {} retained for reference. Recreate desired rules in Worth.",
+            rules.len(),
+            if rules.len() == 1 { "rule" } else { "rules" }
         ))
     }
     Ok(

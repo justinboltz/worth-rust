@@ -370,6 +370,17 @@ fn tiller_reads_cached_cells_overrides_and_stable_ids() {
     let data = imports::read_tiller(include_bytes!("fixtures/tiller.xlsx").to_vec()).unwrap();
     assert_eq!(data["errors"], json!([]));
     assert_eq!(data["transactions"].as_array().unwrap().len(), 4);
+    let warnings = data["warnings"].as_array().unwrap();
+    for message in [
+        "1 older transaction has no Tiller ID.",
+        "1 AutoCat rule retained",
+    ] {
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.as_str().unwrap().starts_with(message))
+        );
+    }
     assert_eq!(
         data["transactions"][0].dec("amount"),
         domain::amount("25.5").unwrap()
